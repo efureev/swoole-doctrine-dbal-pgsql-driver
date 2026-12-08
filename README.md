@@ -89,6 +89,9 @@ Details: [docs/standalone.md](docs/standalone.md).
   transaction.
 - Do not touch the database before the worker starts: a pool inherited across fork is discarded with a warning.
 - `size × number of workers` must fit into Postgres `max_connections`.
+- The connect deadline is the pool's `connect_timeout` (2 s by default). pdo_pgsql under Swoole ignores
+  `PDO::ATTR_TIMEOUT` and `connect_timeout` in the DSN; in direct mode (outside a coroutine) no deadline applies,
+  and the pool never bounds the answer to a query already sent.
 - The package makes DBAL coroutine-safe. The ORM UnitOfWork is still the state of one `EntityManager`:
   concurrent coroutines need an EntityManager per coroutine.
 - `reset_on_release: rollback_only` saves a round-trip, but `SET`, advisory locks and temp tables survive
@@ -109,6 +112,7 @@ Details: [docs/standalone.md](docs/standalone.md).
 | [docs/stats.md](docs/stats.md) | `PoolStats`, metrics hook, alerts |
 | [docs/testing.md](docs/testing.md) | testing an application with the pool; the package's own tests |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | symptom → cause |
+| [UPGRADE-4.0.md](UPGRADE-4.0.md) | migration from v3 (Russian) |
 | [UPGRADE-3.0.md](UPGRADE-3.0.md) | migration from v2 (Russian) |
 | [CHANGELOG.md](CHANGELOG.md) | change history (Russian) |
 | [tests/Integration/README.md](tests/Integration/README.md) | how the integration tests run |

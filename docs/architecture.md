@@ -81,8 +81,9 @@ connections.
 - `drain()` — the worker is leaving but still serves in-flight requests (`worker_exit` under `reload_async`,
   `max_request`, memory restarts): the timer is stopped, idle connections closed, returned connections are
   closed instead of stacked, **new leases are still handed out**.
-- `close()` — full shutdown (`worker_stop`, `console.terminate`): after drain, wait for leased connections up to
-  `drainTimeout`, then close the semaphore so waiters get `PoolClosedException`.
+- `close()` — full shutdown (`worker_stop`, `console.terminate`): after drain, wait for leased and opening
+  connections up to `drainTimeout` (only inside a coroutine: outside one nobody can return them), then close the
+  semaphore so waiters get `PoolClosedException`.
 
 ## Execution flows
 
@@ -130,13 +131,24 @@ Pool::acquire → Slots::acquire(5.0) waits (FIFO) → TIMEOUT → AcquireTimedO
 no lease bound, no defer registered, no token spent
 ```
 
+**Stalled connect**
+
+```
+Pool::acquire → token taken → Pool::open: Timer::tick(connect_timeout) → PDO waits for the server
+  → timer: Coroutine::cancel(cid) → the wait is interrupted, PDOException 08006 [7]
+     (could not interrupt — retried after the same period)
+  → timer cleared → token returned → ConnectTimedOut(stats) → ConnectTimeoutException → PoolConnectTimeoutException
+a successful connect disarms the timer before the coroutine yields again;
+the answer to a query cannot be interrupted this way — Swoole's driver goes back to waiting after cancel()
+```
+
 **Worker recycle and shutdown**
 
 ```
 swoole.worker_exit  (repeats while the loop is not empty) → PoolRegistry::drainAll() → Pool::drain
   → timer cleared → idle closed → in-flight requests keep acquiring; releases destroy (Drained)
 swoole.worker_stop  → PoolRegistry::closeAll(5.0) → Pool::close
-  → wait for inUse == 0 → Slots::close() → waiters get PoolClosedException → PoolClosed(stats)
+  → wait for inUse + connecting == 0 → Slots::close() → waiters get PoolClosedException → PoolClosed(stats)
 console.terminate   → releaseCurrentCoroutine() + closeAll() (a live timer would keep Coroutine\run() alive)
 ```
 
@@ -155,7 +167,7 @@ console.terminate   → releaseCurrentCoroutine() + closeAll() (a live timer wou
 | More than `size` connections under a burst | the token is taken before connecting |
 | Connections lost to accounting bugs | no GC-dependent structures; invariants are asserted by tests |
 | Forgotten release on an exception | `Coroutine::defer` is registered at hand-out |
-| A pool from the master process after fork | the registry discards pools of a foreign pid with a warning, without closing the shared sockets |
+| A pool from the master process after fork | the registry and the DBAL connections drop pools and direct connections of a foreign pid (the registry with a warning) without a ROLLBACK or a return to the pool, and the worker opens its own. The parent's session still ends: libpq sends Terminate when the PDO is freed. Do not touch the database before fork |
 | PDO without the hook blocking the worker | a warning once per registry when a pool is created in a coroutine without `SWOOLE_HOOK_PDO_PGSQL` (a loss of concurrency, not of data; console and master legitimately run without hooks) |
 | `lastInsertId()` reading another session's `lastval` | the lease spans the whole request |
 | Requests in flight losing the DB on worker recycle | `worker_exit` only drains; new leases are handed out until `worker_stop` |

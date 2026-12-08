@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SwooleDoctrinePool\DBAL;
 
+use Closure;
 use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver;
@@ -20,6 +21,8 @@ use SwooleDoctrinePool\Lease\LeaseBinder;
 use SwooleDoctrinePool\Lease\TransactionState;
 use SwooleDoctrinePool\Pool\PoolKey;
 
+use function getmypid;
+
 /**
  * DBAL-обёртка, безопасная для конкурентных корутин. Базовая Doctrine\DBAL\Connection — синглтон
  * контейнера — хранит уровень вложенности транзакции в одном приватном поле для всех корутин воркера;
@@ -35,6 +38,8 @@ class CoroutineSafeConnection extends Connection
     private readonly LeaseBinder $binder;
     private readonly PoolKey $poolKey;
     private readonly TransactionState $directTransaction;
+    /** Процесс, в котором открыта прямая транзакция $directTransaction. */
+    private int $pid;
     private bool $autoCommitMode;
 
     /** @param array<string, mixed> $params */
@@ -51,6 +56,7 @@ class CoroutineSafeConnection extends Connection
         $this->binder = new LeaseBinder($this->api);
         $this->poolKey = PoolKey::fromParams($params);
         $this->directTransaction = new TransactionState();
+        $this->pid = (int)getmypid();
         $this->autoCommitMode = $this->_config->getAutoCommit();
     }
 
@@ -88,6 +94,44 @@ class CoroutineSafeConnection extends Connection
         }
 
         return $this->_conn;
+    }
+
+    /** Без serverVersion в параметрах здесь, при определении платформы, соединение берётся из пула впервые. */
+    #[Override]
+    public function getServerVersion(): string
+    {
+        return $this->convertingPoolFailures(fn(): string => parent::getServerVersion());
+    }
+
+    #[Override]
+    public function quote(string $value): string
+    {
+        return $this->convertingPoolFailures(fn(): string => parent::quote($value));
+    }
+
+    /** @return resource|object */
+    #[Override]
+    public function getNativeConnection()
+    {
+        return $this->convertingPoolFailures(fn(): mixed => parent::getNativeConnection());
+    }
+
+    /**
+     * Эти методы DBAL зовёт без convertException, а соединение из пула берётся лениво, при первом обращении: отказ
+     * пула (PoolExhaustedException, PoolConnectTimeoutException…) должен прийти тем же исключением DBAL, что и из
+     * запроса, а не сырым исключением драйвера.
+     *
+     * @template T
+     * @param Closure(): T $operation
+     * @return T
+     */
+    private function convertingPoolFailures(Closure $operation): mixed
+    {
+        try {
+            return $operation();
+        } catch (Driver\Exception $e) {
+            throw $this->convertException($e);
+        }
     }
 
     #[Override]
@@ -302,10 +346,26 @@ class CoroutineSafeConnection extends Connection
     private function txState(): ?TransactionState
     {
         if (!$this->api->inCoroutine()) {
+            $this->forgetInheritedTransaction();
+
             return $this->directTransaction;
         }
 
         return $this->binder->current($this->poolKey->hash)?->transaction;
+    }
+
+    /**
+     * После fork прямое соединение родителя брошено (VirtualConnection::forgetInherited()), а с ним и его транзакция:
+     * воркер начинает со своего соединения без неё. Тип _conn не проверить — его оборачивают DBAL-middleware.
+     */
+    private function forgetInheritedTransaction(): void
+    {
+        $pid = (int)getmypid();
+
+        if ($pid !== $this->pid) {
+            $this->pid = $pid;
+            $this->directTransaction->reset();
+        }
     }
 
     private function requireTxState(): TransactionState

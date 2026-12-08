@@ -12,7 +12,9 @@ use Doctrine\DBAL\Query;
 use Override;
 use SwooleDoctrinePool\Exception\AcquireTimeoutException;
 use SwooleDoctrinePool\Exception\ConnectionLostException;
+use SwooleDoctrinePool\Exception\ConnectTimeoutException;
 use SwooleDoctrinePool\Exception\PoolClosedException;
+use SwooleDoctrinePool\Exception\PoolConnectTimeoutException;
 use SwooleDoctrinePool\Exception\PoolExhaustedException;
 use SwooleDoctrinePool\Pool\LostConnectionClassifier;
 
@@ -32,12 +34,25 @@ final class PoolExceptionConverter implements ExceptionConverter
     #[Override]
     public function convert(Exception $exception, ?Query $query): DriverException
     {
+        // Уже сконвертированное: DBAL конвертирует поверх connect() и getServerVersion() обёртки, которые конвертируют
+        // сами (BEGIN при autoCommit=false, платформа при раскрытии параметров запроса). DriverException DBAL — тоже
+        // Driver\Exception, и повтор потерял бы тип: PoolExhaustedException стал бы общим DriverException.
+        if ($exception instanceof DriverException) {
+            return $exception;
+        }
+
         if ($exception instanceof ConnectionLostException) {
             return new ConnectionLost($exception, $query);
         }
 
         if ($exception instanceof AcquireTimeoutException || $exception instanceof PoolClosedException) {
             return new PoolExhaustedException($exception, $query);
+        }
+
+        // Прочие отказы подключения (refused, аутентификация) быстрые и остаются ConnectionLost: повтор по ним
+        // слот надолго не держит.
+        if ($exception instanceof ConnectTimeoutException) {
+            return new PoolConnectTimeoutException($exception, $query);
         }
 
         $converted = $this->inner->convert($exception, $query);

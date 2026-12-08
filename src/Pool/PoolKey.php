@@ -64,16 +64,21 @@ final readonly class PoolKey
 
         ksort($identity);
 
-        return new self(
-            hash('xxh128', serialize($identity)),
-            sprintf(
-                '%s@%s:%s/%s',
-                self::scalar($params, 'user', ''),
-                self::scalar($params, 'host', self::scalar($params, 'unix_socket', 'localhost')),
-                self::scalar($params, 'port', '5432'),
-                self::scalar($params, 'dbname', ''),
-            ),
+        $label = sprintf(
+            '%s@%s:%s/%s',
+            self::scalar($params, 'user', ''),
+            self::scalar($params, 'host', self::scalar($params, 'unix_socket', 'localhost')),
+            self::scalar($params, 'port', '5432'),
+            self::scalar($params, 'dbname', ''),
         );
+        // Пулы на одну базу разводят через application_name: без него в метке их метрики и логи сливаются.
+        $applicationName = self::scalar($params, 'application_name', '');
+
+        if ($applicationName !== '') {
+            $label .= '?application_name=' . $applicationName;
+        }
+
+        return new self(hash('xxh128', serialize($identity)), $label);
     }
 
     /** @param array<string, mixed> $params */

@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace SwooleDoctrinePool\Tests\Unit\Driver;
 
+use Doctrine\DBAL\Driver\Connection as DriverConnection;
 use Doctrine\DBAL\Driver\PDO\Exception as PdoDriverException;
-use PDOException;
 use Override;
+use PDOException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use SwooleDoctrinePool\DBAL\CoroutineSafeConnection;
 use SwooleDoctrinePool\Driver\Driver;
 use SwooleDoctrinePool\Driver\LeaseAwareResult;
@@ -25,6 +27,8 @@ use SwooleDoctrinePool\Tests\Unit\Fake\FakeClock;
 use SwooleDoctrinePool\Tests\Unit\Fake\FakeCoroutineApi;
 use SwooleDoctrinePool\Tests\Unit\Fake\FakeInnerDriver;
 use SwooleDoctrinePool\Tests\Unit\Fake\RecordingDispatcher;
+
+use function getmypid;
 
 #[CoversClass(VirtualConnection::class)]
 #[CoversClass(LeaseAwareStatement::class)]
@@ -190,6 +194,59 @@ final class VirtualConnectionTest extends TestCase
         self::assertCount(0, $this->api->timers);
     }
 
+    /** Пул, закешированный соединением до fork, — родителя: в его idle лежат сокеты, общие с ним. */
+    public function testAForkedWorkerTakesItsOwnPoolInsteadOfTheParents(): void
+    {
+        $connection = $this->driver->connect(self::PARAMS);
+        $connection->query('SELECT 1');
+        $this->registry->releaseCurrentCoroutine();
+        $parentPdo = $this->inner->lastPdo();
+        $this->fork($connection);
+
+        $connection->query('SELECT 2');
+
+        self::assertCount(2, $this->inner->connections, 'Воркер взял бы соединение родителя из его idle');
+        self::assertNotContains('query:SELECT 2', $parentPdo->log);
+    }
+
+    public function testAForkedWorkerOpensItsOwnDirectConnection(): void
+    {
+        $this->api->leaveCoroutines();
+        $connection = $this->driver->connect(self::PARAMS);
+        $connection->beginTransaction();
+        $parentPdo = $this->inner->lastPdo();
+        $this->fork($connection);
+
+        $connection->query('SELECT 2');
+        $connection->query('SELECT 3');
+
+        self::assertCount(2, $this->inner->connections, 'Одно своё прямое соединение, а не новое на каждый запрос');
+        self::assertSame(['beginTransaction'], $parentPdo->log, 'ROLLBACK и запрос ушли бы в сессию родителя');
+    }
+
+    public function testAForkedWorkerHasNoCurrentDirectLease(): void
+    {
+        $this->api->leaveCoroutines();
+        $connection = $this->driver->connect(self::PARAMS);
+        $connection->query('SELECT 1');
+        $this->fork($connection);
+
+        self::assertNull($connection->currentLease());
+    }
+
+    public function testDroppingAnInheritedDirectConnectionSendsNoRollback(): void
+    {
+        $this->api->leaveCoroutines();
+        $connection = $this->driver->connect(self::PARAMS);
+        $connection->beginTransaction();
+        $parentPdo = $this->inner->lastPdo();
+        $this->fork($connection);
+
+        unset($connection);
+
+        self::assertSame(['beginTransaction'], $parentPdo->log);
+    }
+
     public function testDroppingTheDirectConnectionRollsBackAndClosesIt(): void
     {
         $this->api->leaveCoroutines();
@@ -275,6 +332,14 @@ final class VirtualConnectionTest extends TestCase
 
         self::assertSame('17.2', $connection->getServerVersion());
         self::assertSame(0, $this->pool()->stats()->inUse, 'Версия отдана из кэша пула, lease не брался');
+    }
+
+    /** Соединение и реестр видят себя в другом процессе — как воркер, унаследовавший их от master. */
+    private function fork(DriverConnection $connection): void
+    {
+        $pid = (int)getmypid() + 1;
+        (new ReflectionProperty(VirtualConnection::class, 'pid'))->setValue($connection, $pid);
+        (new ReflectionProperty(PoolRegistry::class, 'pid'))->setValue($this->registry, $pid);
     }
 
     private function pool(): \SwooleDoctrinePool\Pool\Pool

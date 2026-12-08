@@ -9,6 +9,8 @@ use Override;
 use Swoole\Coroutine\Channel;
 
 use function is_int;
+use function max;
+use function min;
 use function sprintf;
 
 /**
@@ -16,6 +18,9 @@ use function sprintf;
  */
 final class ChannelSlots implements Slots
 {
+    private const float MIN_POP_TIMEOUT = 0.001;
+    private const float MAX_POP_TIMEOUT = 1e15;
+
     private readonly Channel $channel;
     private bool $closed = false;
 
@@ -28,6 +33,19 @@ final class ChannelSlots implements Slots
         }
     }
 
+    /**
+     * Для Channel::pop() 0 и отрицательное значение означают «ждать вечно», таймаут — только положительное, и не
+     * меньше миллисекунды: таймер Swoole считает целыми мс.
+     * Сверху — предел миллисекунд таймера Swoole: больше 9.2e15 с не помещается в long, и Swoole 6.2.2 на каждом
+     * ожидании пишет «Timer::add(): msec value is invalid» (ждёт при этом без срока).
+     *
+     * @internal
+     */
+    public static function popTimeout(float $timeout): float
+    {
+        return max(self::MIN_POP_TIMEOUT, min($timeout, self::MAX_POP_TIMEOUT));
+    }
+
     #[Override]
     public function acquire(float $timeout): SlotResult
     {
@@ -35,8 +53,7 @@ final class ChannelSlots implements Slots
             return SlotResult::Closed;
         }
 
-        // Для Channel::pop() 0 и отрицательное значение означают «ждать вечно», таймаут — только положительное.
-        $token = $this->channel->pop($timeout > 0.0 ? $timeout : 0.001);
+        $token = $this->channel->pop(self::popTimeout($timeout));
 
         if ($token !== false) {
             return SlotResult::Acquired;

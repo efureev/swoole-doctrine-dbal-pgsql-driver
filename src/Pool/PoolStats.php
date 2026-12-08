@@ -22,7 +22,28 @@ final readonly class PoolStats
         public int $acquireTimeoutsTotal,
         public int $rollbacksOnReleaseTotal,
         public int $validationFailuresTotal,
+        public int $connectTimeoutsTotal = 0,
     ) {
+    }
+
+    /** Тот же снимок под другой меткой: PoolRegistry::stats() различает так пулы, делящие метку. */
+    public function withLabel(string $label): self
+    {
+        return new self(
+            label: $label,
+            size: $this->size,
+            idle: $this->idle,
+            inUse: $this->inUse,
+            connecting: $this->connecting,
+            waiting: $this->waiting,
+            createdTotal: $this->createdTotal,
+            closedTotal: $this->closedTotal,
+            acquiredTotal: $this->acquiredTotal,
+            acquireTimeoutsTotal: $this->acquireTimeoutsTotal,
+            rollbacksOnReleaseTotal: $this->rollbacksOnReleaseTotal,
+            validationFailuresTotal: $this->validationFailuresTotal,
+            connectTimeoutsTotal: $this->connectTimeoutsTotal,
+        );
     }
 
     public function open(): int
@@ -44,6 +65,7 @@ final readonly class PoolStats
             'closed_total' => $this->closedTotal,
             'acquired_total' => $this->acquiredTotal,
             'acquire_timeouts_total' => $this->acquireTimeoutsTotal,
+            'connect_timeouts_total' => $this->connectTimeoutsTotal,
             'rollbacks_on_release_total' => $this->rollbacksOnReleaseTotal,
             'validation_failures_total' => $this->validationFailuresTotal,
         ];

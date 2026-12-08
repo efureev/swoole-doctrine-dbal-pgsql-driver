@@ -5,6 +5,8 @@
 | Symptom | Cause | What to do |
 |---|---|---|
 | warning `SWOOLE_HOOK_PDO_PGSQL не включён` in an HTTP worker | the pdo_pgsql hook is not in `hook_flags`, or Swoole was built without `--enable-swoole-pgsql` — PDO blocks the worker on every query | `SWOOLE_HOOK_ALL` in `hook_flags`; `php --ri swoole` must show `coroutine_pgsql => enabled`. In a console command or the master the warning is expected |
+| warning `соединения на один DSN заданы с разными настройками пула` | two DBAL connections with identical connection parameters but different `swoole_doctrine_pool` keys: the pool is shared, and the settings of whichever reached the database first apply (`used` and `ignored` in the context) | align the settings or make the DSNs differ (`application_name`) |
+| warning `таймер connect_timeout не взведён` | Swoole did not arm the connect deadline timer: the connect waits with no deadline | check that the worker runs inside the Swoole event loop; `php --ri swoole` |
 | `PoolExhaustedException` | all `size` connections busy for longer than `acquire_timeout` | raise `size`, shorten holding (release earlier with `close()`), check `rollbacks_on_release_total` and slow queries |
 | Requests under load run sequentially, the worker "freezes" | PDO without the hook blocks the worker | see the first row; `HookSanityTest` checks exactly this |
 | `LeaseViolationException: … belongs to coroutine N` | a `Statement` created in one coroutine executed in another (e.g. from `go()` inside a handler) | take the connection in the coroutine that executes the query |
@@ -21,6 +23,9 @@
 | `SET`/advisory lock/temp table "moved" into another request | `reset_on_release: rollback_only` | go back to `discard`, or `RESET` manually at the end of the request |
 | ORM: entities of a "foreign" request in flush | one `EntityManager` shared by several coroutines | an EntityManager per coroutine |
 | `Class "Pdo\Pgsql" not found` | DBAL's stock `Driver\PDO\PgSQL\Driver` is used directly with Swoole's pdo_pgsql | go through the pool driver (`PoolDriverMiddleware` replaces the stock driver) or `PgsqlDriver` |
+| `PoolConnectTimeoutException` (a `ConnectionException`) wrapping `ConnectTimeoutException` | Postgres/pgbouncer did not finish the connect within `connect_timeout` | database and bouncer metrics for that moment (CPU, client queue), network; the `connect_timeouts_total` counter. Raising `size` does not help |
+| `worker exit timeout, forced termination` and `all coroutines are asleep - deadlock`, the coroutine dump shows `PDO->__construct()` | a connect to a stalled Postgres/pgbouncer waits for an answer without a deadline (versions before 4.0 or a too large `connect_timeout`), a recycling worker does not fit into `max_wait_time` | `connect_timeout`, and `acquire_timeout + connect_timeout` < Swoole's `max_wait_time` |
+| A coroutine hangs in `PDO->query()`/`PDO->exec()`/`PDOStatement->execute()`, recycling ends in `forced termination` | the server stopped answering mid-query (including `SET NAMES` on a connect with `charset`); the answer to a query cannot be interrupted under the pdo_pgsql hook — `connect_timeout` does not apply | `statement_timeout` for long queries, pgbouncer's `query_wait_timeout`; look for the stall on the database and network side |
 | `Swoole\Error: API must be called in the coroutine` from PDO | hooks enabled globally, PDO used outside a coroutine | set hooks via `Coroutine::set(['hook_flags' => …])`, use PDO inside `Coroutine\run()` |
 
 Useful queries:

@@ -12,7 +12,7 @@ use Throwable;
 
 /**
  * Null-safe обёртка над PSR-14 и PSR-3. Событие строится лениво (без диспетчера — ноль аллокаций),
- * а исключение слушателя не может сорвать release, который выполняется в defer.
+ * а исключение слушателя или логгера не может сорвать release, который выполняется в defer.
  */
 final class EventEmitter
 {
@@ -22,7 +22,7 @@ final class EventEmitter
         private readonly ?EventDispatcherInterface $dispatcher = null,
         ?LoggerInterface $logger = null,
     ) {
-        $this->logger = $logger ?? new NullLogger();
+        $this->logger = $logger === null ? new NullLogger() : new NeverThrowingLogger($logger);
     }
 
     public function logger(): LoggerInterface

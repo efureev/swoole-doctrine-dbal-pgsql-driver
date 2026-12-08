@@ -56,6 +56,11 @@ final class Lease
         return $this->released;
     }
 
+    public function isFor(Pool $pool): bool
+    {
+        return $this->pool === $pool;
+    }
+
     public function isBroken(): bool
     {
         return $this->broken;

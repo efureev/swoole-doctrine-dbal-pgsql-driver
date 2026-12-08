@@ -11,6 +11,8 @@ use function array_keys;
 use function in_array;
 use function is_array;
 use function is_bool;
+use function floor;
+use function is_nan;
 use function is_float;
 use function is_int;
 use function is_numeric;
@@ -18,6 +20,10 @@ use function is_string;
 use function sprintf;
 use function strtolower;
 use function trim;
+use function var_export;
+
+use const PHP_INT_MAX;
+use const PHP_INT_MIN;
 
 /**
  * Настройки одного пула. Единственный источник значений по умолчанию — и для standalone-использования
@@ -37,12 +43,17 @@ final readonly class PoolConfig
     public const float DEFAULT_VALIDATE_IDLE_AFTER = 5.0;
     public const string DEFAULT_RESET_ON_RELEASE = 'discard';
     public const int DEFAULT_MAINTENANCE_INTERVAL = 0;
+    public const float DEFAULT_CONNECT_TIMEOUT = 2.0;
+    public const float MIN_CONNECT_TIMEOUT = 0.001;
+    /** Предел интервала таймера Swoole, как в SwooleCoroutineApi::milliseconds(): 1e18 мс. */
+    private const float MAX_MAINTENANCE_INTERVAL = 1e15;
 
     /** @var list<string> */
     public const array KEYS = [
         'size',
         'min_idle',
         'acquire_timeout',
+        'connect_timeout',
         'max_lifetime',
         'idle_timeout',
         'max_uses',
@@ -56,6 +67,7 @@ final readonly class PoolConfig
      * @param ?float $idleTimeout       null — никогда не закрывать по простою
      * @param ?float $validateIdleAfter   null — никогда не проверять; 0.0 — проверять всегда
      * @param float  $maintenanceInterval 0 — без таймера: простаивающие закрываются лениво при возврате соединений
+     * @param float  $connectTimeout      действует только в корутине: вне её прервать подключение нечем
      */
     public function __construct(
         public int $size = self::DEFAULT_SIZE,
@@ -67,7 +79,36 @@ final readonly class PoolConfig
         public ?float $validateIdleAfter = self::DEFAULT_VALIDATE_IDLE_AFTER,
         public ResetPolicy $resetOnRelease = ResetPolicy::Discard,
         public float $maintenanceInterval = self::DEFAULT_MAINTENANCE_INTERVAL,
+        public float $connectTimeout = self::DEFAULT_CONNECT_TIMEOUT,
     ) {
+        $seconds = [
+            'acquire_timeout' => $acquireTimeout,
+            'connect_timeout' => $connectTimeout,
+            'max_lifetime' => $maxLifetime,
+            'idle_timeout' => $idleTimeout,
+            'validate_idle_after' => $validateIdleAfter,
+            'maintenance_interval' => $maintenanceInterval,
+        ];
+
+        foreach ($seconds as $key => $value) {
+            if ($value !== null && is_nan($value)) {
+                throw InvalidConfigurationException::constraint(
+                    sprintf('%s должен быть числом секунд, получено NAN.', $key),
+                );
+            }
+        }
+
+        // Бесконечность у остальных ключей — «никогда» или «без срока», а бесконечный таймер обслуживания лишь держал
+        // бы event loop, ничего не делая. Как и всё, что дальше предела таймера: Swoole урезал бы такой интервал до
+        // предела, и таймер никогда бы не сработал.
+        if ($maintenanceInterval > self::MAX_MAINTENANCE_INTERVAL) {
+            throw InvalidConfigurationException::constraint(sprintf(
+                'maintenance_interval должен быть конечным числом секунд, не больше 1e15 (0 — без таймера), '
+                . 'получено %s.',
+                var_export($maintenanceInterval, true),
+            ));
+        }
+
         if ($size < 1) {
             throw InvalidConfigurationException::constraint(sprintf('size должен быть >= 1, получено %d.', $size));
         }
@@ -84,6 +125,14 @@ final readonly class PoolConfig
             throw InvalidConfigurationException::constraint(sprintf(
                 'acquire_timeout должен быть > 0, получено %s.',
                 $acquireTimeout,
+            ));
+        }
+
+        if ($connectTimeout < self::MIN_CONNECT_TIMEOUT) {
+            throw InvalidConfigurationException::constraint(sprintf(
+                'connect_timeout должен быть >= %s (таймер считает миллисекундами), получено %s.',
+                self::MIN_CONNECT_TIMEOUT,
+                $connectTimeout,
             ));
         }
 
@@ -159,6 +208,7 @@ final readonly class PoolConfig
             ),
             resetOnRelease: $reset,
             maintenanceInterval: self::float($options, 'maintenance_interval', self::DEFAULT_MAINTENANCE_INTERVAL),
+            connectTimeout: self::float($options, 'connect_timeout', self::DEFAULT_CONNECT_TIMEOUT),
         );
     }
 
@@ -169,6 +219,7 @@ final readonly class PoolConfig
             'size' => $this->size,
             'min_idle' => $this->minIdle,
             'acquire_timeout' => $this->acquireTimeout,
+            'connect_timeout' => $this->connectTimeout,
             'max_lifetime' => $this->maxLifetime,
             'idle_timeout' => $this->idleTimeout,
             'max_uses' => $this->maxUses,
@@ -195,7 +246,14 @@ final readonly class PoolConfig
             return (int)$value;
         }
 
-        if (is_float($value) && (float)(int)$value === $value) {
+        // Приведение float за пределами int к int даёт мусор и предупреждение: сначала диапазон. Верхняя граница
+        // строгая: (float)PHP_INT_MAX — это уже 2^63, за пределами int. NaN и бесконечности сравнения не проходят.
+        if (
+            is_float($value)
+            && $value >= (float)PHP_INT_MIN
+            && $value < (float)PHP_INT_MAX
+            && floor($value) === $value
+        ) {
             return (int)$value;
         }
 

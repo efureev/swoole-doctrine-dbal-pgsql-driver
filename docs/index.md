@@ -18,5 +18,6 @@
 | **Operations** | | |
 | [testing.md](testing.md) | testing an application with the pool (direct mode, coroutines), the package's own tests | writing tests |
 | [troubleshooting.md](troubleshooting.md) | symptom → cause → what to do | something went wrong |
+| [../UPGRADE-4.0.md](../UPGRADE-4.0.md) | migration from v3: connect deadline, pool labels (Russian) | upgrading |
 | [../UPGRADE-3.0.md](../UPGRADE-3.0.md) | step-by-step migration from v2 (Russian) | upgrading |
 | [../CHANGELOG.md](../CHANGELOG.md) | change history (Russian) | |

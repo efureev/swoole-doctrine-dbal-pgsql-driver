@@ -26,9 +26,9 @@ $connection = DriverManager::getConnection([
         'pool' => [
             'size' => 20, 'min_idle' => 2, 'acquire_timeout' => 3.0, 'max_lifetime' => 1800,
             'idle_timeout' => 60, 'max_uses' => 0, 'validate_idle_after' => 5.0,
-            'reset_on_release' => 'discard', 'maintenance_interval' => 0,
+            'reset_on_release' => 'discard', 'maintenance_interval' => 0, 'connect_timeout' => 1.0,
         ],
-        PDO::ATTR_TIMEOUT => 5,        // integer keys reach PDO (for pgsql this is connect_timeout)
+        // integer keys (PDO::ATTR_*) reach PDO; PDO::ATTR_TIMEOUT does not work under Swoole — see connect_timeout
     ],
 ], $config);
 ```

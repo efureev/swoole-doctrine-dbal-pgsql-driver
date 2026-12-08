@@ -6,6 +6,9 @@ namespace SwooleDoctrinePool\Pool;
 
 use Doctrine\DBAL\Driver\Exception as DriverException;
 use PDOException;
+use SwooleDoctrinePool\Exception\AcquireTimeoutException;
+use SwooleDoctrinePool\Exception\ConnectTimeoutException;
+use SwooleDoctrinePool\Exception\PoolClosedException;
 use Throwable;
 
 use function in_array;
@@ -39,6 +42,18 @@ final class LostConnectionClassifier
 
     public function isLost(Throwable $exception): bool
     {
+        // Отказ пула выдать соединение: потерять было нечего. Проверяется по всей цепочке до SQLSTATE: DBAL-обёртка
+        // отдаёт его 08001, а внутри ConnectTimeoutException — 08006 прерванного коннекта.
+        for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
+            if (
+                $e instanceof AcquireTimeoutException
+                || $e instanceof ConnectTimeoutException
+                || $e instanceof PoolClosedException
+            ) {
+                return false;
+            }
+        }
+
         for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
             $sqlState = $this->sqlState($e);
 

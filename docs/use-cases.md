@@ -172,7 +172,9 @@ swoole_doctrine_pool:
 ```
 
 One pool per DSN (`host/port/dbname/user/password/...`); two connections with identical parameters share
-a pool. A coroutine may hold one lease in each pool at the same time; transactions of different databases
+a pool, and the pool settings (`size`, `connect_timeout`…) of whichever connection created it first apply. If
+the settings differ, the registry logs the warning `соединения на один DSN заданы с разными настройками пула`
+once; if you need different settings, make the DSNs differ, e.g. by `application_name`. A coroutine may hold one lease in each pool at the same time; transactions of different databases
 are independent (there is no two-phase commit).
 
 ## 8. Graceful shutdown and reload
@@ -191,7 +193,10 @@ Your own runtime:
 $server->on('workerStop', static fn() => $registry->closeAll(drainTimeout: 10.0));
 ```
 
-Keep `drainTimeout` below the orchestrator's `terminationGracePeriodSeconds`.
+`drainTimeout` is one deadline for all pools; keep it below the orchestrator's `terminationGracePeriodSeconds`.
+`closeAll()` can wait for leased connections only inside a coroutine: outside one, nobody returns them while the
+process sleeps, so the pools close at once with the warning about connections still on hands, and `drainTimeout`
+has no effect.
 
 ## 9. Warming up connections on worker start
 

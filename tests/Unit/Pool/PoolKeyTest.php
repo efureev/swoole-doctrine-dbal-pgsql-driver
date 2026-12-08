@@ -58,4 +58,14 @@ final class PoolKeyTest extends TestCase
         self::assertSame('app@db:5432/app', $key->label);
         self::assertStringNotContainsString('secret', $key->label);
     }
+
+    /** Им документация советует разводить пулы на одну базу: в метриках и логах они не должны сливаться. */
+    public function testTheLabelTellsPoolsWithDifferentApplicationNamesApart(): void
+    {
+        self::assertSame(
+            'app@db:5432/app?application_name=jobs',
+            PoolKey::fromParams(['application_name' => 'jobs'] + self::PARAMS)->label,
+        );
+        self::assertSame('app@db:5432/app', PoolKey::fromParams(['application_name' => ''] + self::PARAMS)->label);
+    }
 }

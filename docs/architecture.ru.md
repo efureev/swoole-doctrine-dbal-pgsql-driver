@@ -78,8 +78,9 @@ Doctrine\DBAL\Connection ── CoroutineSafeConnection        приложен�
 - `drain()` — воркер уходит, но ещё дообслуживает запросы (`worker_exit` при `reload_async`, `max_request`,
   перезапуск по памяти): таймер снят, простаивающие закрыты, возвращаемые закрываются вместо возврата в стек,
   **новые lease по-прежнему выдаются**.
-- `close()` — полное закрытие (`worker_stop`, `console.terminate`): после drain ждёт занятые до `drainTimeout`,
-  затем закрывает семафор — ожидающие получают `PoolClosedException`.
+- `close()` — полное закрытие (`worker_stop`, `console.terminate`): после drain ждёт занятые и открывающиеся
+  до `drainTimeout` (только в корутине: вне её их никто не вернёт), затем закрывает семафор — ожидающие получают
+  `PoolClosedException`.
 
 ## Потоки выполнения
 
@@ -127,13 +128,24 @@ Pool::acquire → Slots::acquire(5.0) ждёт (FIFO) → TIMEOUT → AcquireTim
 lease не привязан, defer не зарегистрирован, токен не потрачен
 ```
 
+**Зависший коннект**
+
+```
+Pool::acquire → токен взят → Pool::open: Timer::tick(connect_timeout) → PDO ждёт ответа сервера
+  → таймер: Coroutine::cancel(cid) → ожидание прервано, PDOException 08006 [7]
+     (прервать не удалось — повтор через тот же срок)
+  → таймер снят → токен возвращён → ConnectTimedOut(stats) → ConnectTimeoutException → PoolConnectTimeoutException
+успешный коннект снимает таймер раньше, чем корутина снова уступит планировщику;
+ответ на запрос так не прервать — драйвер Swoole после cancel() снова встаёт в ожидание
+```
+
 **Рецикл и остановка воркера**
 
 ```
 swoole.worker_exit  (повторяется, пока loop не пуст) → PoolRegistry::drainAll() → Pool::drain
   → таймер снят → idle закрыты → запросы в полёте продолжают брать соединения; release уничтожает (Drained)
 swoole.worker_stop  → PoolRegistry::closeAll(5.0) → Pool::close
-  → ждать inUse == 0 → Slots::close() → ожидающие получают PoolClosedException → PoolClosed(stats)
+  → ждать inUse + connecting == 0 → Slots::close() → ожидающие получают PoolClosedException → PoolClosed(stats)
 console.terminate   → releaseCurrentCoroutine() + closeAll() (живой таймер не дал бы Coroutine\run() вернуться)
 ```
 
@@ -152,7 +164,7 @@ console.terminate   → releaseCurrentCoroutine() + closeAll() (живой та�
 | Больше `size` соединений под наплывом | токен до подключения |
 | Потеря соединений из-за ошибок учёта | нет GC-зависимых структур; инварианты проверяются тестами |
 | Забытый release при исключении | `Coroutine::defer` регистрируется при выдаче |
-| Пул из master-процесса после fork | реестр отбрасывает пулы чужого pid с warning, не закрывая разделённые сокеты |
+| Пул из master-процесса после fork | реестр и соединения DBAL бросают пулы и прямые соединения чужого pid (реестр — с warning) без ROLLBACK и возврата в пул, воркер открывает свои. Сессию родителя это всё равно завершает: освобождая PDO, libpq шлёт Terminate. Не обращайтесь к БД до fork |
 | PDO без хука блокирует воркер | warning один раз на реестр при создании пула в корутине без `SWOOLE_HOOK_PDO_PGSQL` (потеря конкурентности, не данных; консоль и master легитимно живут без хуков) |
 | `lastInsertId()` читает `lastval` чужой сессии | lease на весь запрос |
 | Запросы в полёте теряют БД при рецикле воркера | `worker_exit` только drain; новые lease выдаются до `worker_stop` |

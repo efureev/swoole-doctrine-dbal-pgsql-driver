@@ -17,8 +17,13 @@ is logged and does not interrupt the release.
 | `LeaseReleased` | `poolLabel`, `cid`, `connectionId`, `heldSeconds`, `rolledBack`, `viaDefer` | the connection went back to idle |
 | `RolledBackOnRelease` | `poolLabel`, `cid`, `connectionId`, `viaDefer` | there was an open transaction on release — rolled back. Almost always a handler bug |
 | `AcquireTimedOut` | `poolLabel`, `cid`, `waitedSeconds`, `stats` | `acquire_timeout` expired |
+| `ConnectTimedOut` | `poolLabel`, `cid`, `waitedSeconds`, `stats` | a connect was cancelled at `connect_timeout`; `stats` is taken after the slot was returned |
 
-`poolLabel` is `user@host:port/dbname`, without the password.
+`poolLabel` is `user@host:port/dbname`, without the password; with `?application_name=…` when one is set.
+
+`LeaseAcquired` is not necessarily paired with `LeaseReleased`: a connection closed on release (broken, expired,
+pool closing) or revoked because a `LeaseAcquired` listener closed the pool yields only `ConnectionClosed`. Take
+the number of leased connections from `PoolStats::$inUse`, not from the difference of events.
 
 A subscriber example (Symfony):
 

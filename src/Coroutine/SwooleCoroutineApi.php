@@ -14,12 +14,13 @@ use SwooleDoctrinePool\Exception\UnsupportedRuntimeException;
 
 use function defined;
 use function extension_loaded;
-use function max;
 use function round;
 use function usleep;
 
-final class SwooleCoroutineApi implements CoroutineApi
+final class SwooleCoroutineApi implements CancellableCoroutineApi
 {
+    private const int MAX_TIMER_MS = 1_000_000_000_000_000_000;
+
     public static function create(): CoroutineApi
     {
         return extension_loaded('swoole') ? new self() : new NoCoroutineApi();
@@ -75,7 +76,7 @@ final class SwooleCoroutineApi implements CoroutineApi
     #[Override]
     public function tick(float $seconds, Closure $callback): ?int
     {
-        $id = Timer::tick(max(1, (int)round($seconds * 1000.0)), static fn(): mixed => $callback());
+        $id = Timer::tick(self::milliseconds($seconds), static fn(): mixed => $callback());
 
         return $id === false ? null : $id;
     }
@@ -84,6 +85,34 @@ final class SwooleCoroutineApi implements CoroutineApi
     public function clearTimer(int $timerId): void
     {
         Timer::clear($timerId);
+    }
+
+    #[Override]
+    public function cancel(int $cid): bool
+    {
+        return Coroutine::cancel($cid);
+    }
+
+    /**
+     * Интервал таймера в мс, от 1 до 1e18 (~31 млн лет, «никогда»): больше (в том числе INF и NaN) — 1e18, меньше
+     * (в том числе -INF) — 1. Приведение float за пределами int к int даёт мусор и предупреждение. Предел — с запасом
+     * до PHP_INT_MAX: Swoole складывает интервал с текущим временем таймера; тот же предел у ChannelSlots.
+     *
+     * @internal
+     */
+    public static function milliseconds(float $seconds): int
+    {
+        $milliseconds = round($seconds * 1000.0);
+
+        if (!($milliseconds < (float)self::MAX_TIMER_MS)) {
+            return self::MAX_TIMER_MS;
+        }
+
+        if ($milliseconds < 1.0) {
+            return 1;
+        }
+
+        return (int)$milliseconds;
     }
 
     #[Override]

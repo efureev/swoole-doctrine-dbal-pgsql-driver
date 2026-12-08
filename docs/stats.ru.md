@@ -8,15 +8,16 @@
 
 | Поле | Смысл | Норма |
 |---|---|---|
-| `label` | `user@host:port/dbname` | |
+| `label` | `user@host:port/dbname`, с `?application_name=…`, если он задан. Пулы, отличающиеся только TLS-параметрами или `driverOptions`, делят метку: в ключе и в `label` снимка у каждого из них ещё `#` и начало хеша, и ключ меняется, когда второй появляется или уходит. Стабильный ключ — разный `application_name` | |
 | `size` | лимит | |
 | `idle` | простаивают в пуле | |
-| `inUse` | на руках у корутин | ≈ число одновременных запросов |
+| `inUse` | на руках у корутин, включая проверку `SELECT 1` перед выдачей и сброс при возврате | ≈ число одновременных запросов |
 | `connecting` | открываются прямо сейчас | |
 | `waiting` | корутин ждут слот | 0 — иначе `size` мал |
 | `createdTotal` / `closedTotal` | открыто / закрыто за время жизни пула | растут медленно; быстро — маленький `max_lifetime`/`max_uses` или обрывы |
 | `acquiredTotal` | выдач | |
 | `acquireTimeoutsTotal` | исчерпаний (`PoolExhaustedException`) | 0 |
+| `connectTimeoutsTotal` | подключений, прерванных по `connect_timeout` | 0 — иначе Postgres/pgbouncer не принимает подключения вовремя |
 | `rollbacksOnReleaseTotal` | откатов при возврате | 0 — иначе обработчики не закрывают транзакции |
 | `validationFailuresTotal` | мёртвых соединений, пойманных `SELECT 1` | ~0; рост — сеть/idle-killer |
 
@@ -54,12 +55,14 @@ final class PoolMetricsCollector
 ```
 
 Счётчики (`*_total`) — накопительные с момента создания пула; для честного Prometheus-counter
-удобнее инкрементировать по [событиям](events.ru.md) (`AcquireTimedOut`, `RolledBackOnRelease`,
+удобнее инкрементировать по [событиям](events.ru.md) (`AcquireTimedOut`, `ConnectTimedOut`, `RolledBackOnRelease`,
 `ConnectionClosed`) или отдавать снимок как gauge.
 
 ## Алерты
 
 - `acquire_timeouts_total` растёт → мало `size` или запросы держат соединение слишком долго.
+- `connect_timeouts_total` растёт → Postgres или pgbouncer не принимает подключения вовремя: перегрузка, сеть.
+  Исчерпанный `max_connections` отказывает сразу (`53300`), исчерпанный пул pgbouncer держит первый запрос.
 - `rollbacks_on_release_total` растёт → обработчики выходят с открытой транзакцией.
 - `waiting > 0` устойчиво → близко к исчерпанию.
 - `closed_total` растёт быстро при ровной нагрузке → обрывы соединений или слишком агрессивный `max_lifetime`.

@@ -17,7 +17,10 @@ use PHPUnit\Framework\TestCase;
 use SwooleDoctrinePool\Driver\PoolExceptionConverter;
 use SwooleDoctrinePool\Exception\AcquireTimeoutException;
 use SwooleDoctrinePool\Exception\ConnectionLostException;
+use SwooleDoctrinePool\Exception\ConnectTimeoutException;
+use SwooleDoctrinePool\Exception\Exception as PackageException;
 use SwooleDoctrinePool\Exception\PoolClosedException;
+use SwooleDoctrinePool\Exception\PoolConnectTimeoutException;
 use SwooleDoctrinePool\Exception\PoolExhaustedException;
 use SwooleDoctrinePool\Pool\LostConnectionClassifier;
 
@@ -39,6 +42,28 @@ final class PoolExceptionConverterTest extends TestCase
         self::assertInstanceOf(PoolExhaustedException::class, $converted);
         self::assertInstanceOf(ConnectionException::class, $converted);
         self::assertNotInstanceOf(ConnectionLost::class, $converted, 'Исчерпание пула — не потеря соединения: lease нечего закрывать');
+    }
+
+    public function testConnectTimeoutBecomesAConnectionExceptionWithThePackageMarkerNotConnectionLost(): void
+    {
+        $converted = $this->converter->convert(
+            ConnectTimeoutException::afterWaiting('p', 0.5, 0.5, new PDOException('SQLSTATE[08006] [7]')),
+            null,
+        );
+
+        self::assertInstanceOf(ConnectionException::class, $converted);
+        self::assertNotInstanceOf(ConnectionLost::class, $converted, 'Соединения не было — терять нечего');
+        self::assertNotInstanceOf(PoolExhaustedException::class, $converted, 'Пул не исчерпан: Postgres не ответил');
+        self::assertInstanceOf(PoolConnectTimeoutException::class, $converted);
+        self::assertInstanceOf(PackageException::class, $converted, 'Маркер пакета ловит и таймаут подключения');
+    }
+
+    /** DBAL конвертирует поверх connect() и getServerVersion() обёртки, которые уже сконвертировали сами. */
+    public function testAnAlreadyConvertedExceptionIsReturnedAsIs(): void
+    {
+        $once = $this->converter->convert(AcquireTimeoutException::afterWaiting('p', 5.0, 10, 2), null);
+
+        self::assertSame($once, $this->converter->convert($once, null));
     }
 
     public function testPoolClosedBecomesPoolExhausted(): void

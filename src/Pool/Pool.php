@@ -7,10 +7,12 @@ namespace SwooleDoctrinePool\Pool;
 use PDOException;
 use SwooleDoctrinePool\Config\PoolConfig;
 use SwooleDoctrinePool\Config\ResetPolicy;
+use SwooleDoctrinePool\Coroutine\CancellableCoroutineApi;
 use SwooleDoctrinePool\Coroutine\CoroutineApi;
 use SwooleDoctrinePool\Event\AcquireTimedOut;
 use SwooleDoctrinePool\Event\ConnectionClosed;
 use SwooleDoctrinePool\Event\ConnectionOpened;
+use SwooleDoctrinePool\Event\ConnectTimedOut;
 use SwooleDoctrinePool\Event\EventEmitter;
 use SwooleDoctrinePool\Event\LeaseAcquired;
 use SwooleDoctrinePool\Event\LeaseReleased;
@@ -18,6 +20,7 @@ use SwooleDoctrinePool\Event\PoolClosed;
 use SwooleDoctrinePool\Event\PoolCreated;
 use SwooleDoctrinePool\Event\RolledBackOnRelease;
 use SwooleDoctrinePool\Exception\AcquireTimeoutException;
+use SwooleDoctrinePool\Exception\ConnectTimeoutException;
 use SwooleDoctrinePool\Exception\PoolClosedException;
 use Throwable;
 
@@ -25,6 +28,7 @@ use function array_pop;
 use function array_shift;
 use function array_values;
 use function count;
+use function is_finite;
 
 /**
  * Пул физических соединений одного DSN в одном воркере.
@@ -43,7 +47,18 @@ final class Pool
     private int $connecting = 0;
     private int $nextId = 1;
     private bool $draining = false;
+    private bool $started = false;
     private bool $closing = false;
+    private ?int $closingCid = null;
+    /**
+     * Сколько токенов (из inUse и connecting) корутина держит, пока сама находится в коде пула: в проверке,
+     * открытии, закрытии или сбросе соединения. Если слушатель события из этих окон вызовет close(), ждать их
+     * бессмысленно — они вернутся, только когда close() закончится.
+     *
+     * @var array<int, int>
+     */
+    private array $heldInside = [];
+    private bool $deadlineUnarmedWarned = false;
     private bool $closed = false;
     private bool $maintaining = false;
     private ?int $timerId = null;
@@ -53,6 +68,7 @@ final class Pool
     private int $closedTotal = 0;
     private int $acquiredTotal = 0;
     private int $acquireTimeoutsTotal = 0;
+    private int $connectTimeoutsTotal = 0;
     private int $rollbacksOnReleaseTotal = 0;
     private int $validationFailuresTotal = 0;
 
@@ -64,18 +80,38 @@ final class Pool
         private readonly CoroutineApi $api,
         private readonly Clock $clock,
         private readonly EventEmitter $events,
+        bool $start = true,
     ) {
-        $this->events->emit(fn(): PoolCreated => new PoolCreated($key->label, $config));
+        if ($start) {
+            $this->start();
+        }
+    }
+
+    /**
+     * Объявляет пул (PoolCreated) и запускает обслуживание. Реестр зовёт это уже после регистрации пула: слушатель
+     * может уступить управление, и первый запрос другой корутины должен застать пул в реестре, а не создать второй.
+     *
+     * @internal
+     */
+    public function start(): void
+    {
+        if ($this->started) {
+            return;
+        }
+
+        $this->started = true;
+        $this->events->emit(fn(): PoolCreated => new PoolCreated($this->key->label, $this->config));
 
         // Таймер только по явной настройке: живой таймер не даёт завершиться консольной команде,
         // демону и воркеру при reload_async — без него простаивающие закрываются лениво при release.
-        if ($config->maintenanceInterval > 0.0) {
-            $this->timerId = $api->tick($config->maintenanceInterval, $this->maintain(...));
+        if ($this->config->maintenanceInterval > 0.0 && !$this->closing && !$this->draining) {
+            $this->timerId = $this->api->tick($this->config->maintenanceInterval, $this->maintain(...));
         }
     }
 
     /**
      * @throws AcquireTimeoutException
+     * @throws ConnectTimeoutException
      * @throws PoolClosedException
      * @throws \Doctrine\DBAL\Driver\Exception при ошибке подключения
      */
@@ -112,50 +148,38 @@ final class Pool
         }
 
         // Токен на руках: с этого места любой выход, кроме return, обязан вернуть его через destroy()/release().
-        if ($this->isClosing()) {
-            $this->slots->release();
-
-            throw PoolClosedException::forPool($this->key->label);
-        }
+        $this->refuseIfClosing();
 
         while (($connection = array_pop($this->idle)) !== null) {
             $now = $this->clock->now();
             $reason = $connection->expiredReason($this->config, $now);
 
             if ($reason !== null) {
-                $this->destroy($connection, $reason, releaseSlot: false);
+                $this->destroyHeld($connection, $reason);
                 continue;
             }
 
-            if (!$this->validate($connection, $now)) {
-                $this->destroy($connection, CloseReason::ValidationFailed, releaseSlot: false);
+            try {
+                $valid = $this->validate($connection, $now);
+            } catch (Throwable $e) {
+                $this->validationFailuresTotal++;
+                $this->destroy($connection, CloseReason::ValidationFailed);
+
+                throw $e;
+            }
+
+            if (!$valid) {
+                $this->destroyHeld($connection, CloseReason::ValidationFailed);
                 continue;
             }
 
             return $this->handOut($connection, $startedAt, fromIdle: true);
         }
 
-        $this->connecting++;
+        // Проверка простаивающих могла уступить управление, и за это время начался close().
+        $this->refuseIfClosing();
 
-        try {
-            $connection = $this->factory->open($this->nextId++);
-        } catch (Throwable $e) {
-            $this->connecting--;
-            $this->slots->release();
-
-            throw $e;
-        }
-
-        $this->connecting--;
-        $this->createdTotal++;
-        $this->serverVersion ??= $connection->serverVersion;
-        $this->events->emit(fn(): ConnectionOpened => new ConnectionOpened(
-            $this->key->label,
-            $connection->id,
-            $this->clock->now() - $connection->createdAt,
-        ));
-
-        return $this->handOut($connection, $startedAt, fromIdle: false);
+        return $this->handOut($this->open(), $startedAt, fromIdle: false);
     }
 
     /**
@@ -164,51 +188,14 @@ final class Pool
      */
     public function release(PhysicalConnection $connection, bool $broken, bool $viaDefer = false): void
     {
-        $this->inUse--;
         $heldSince = $connection->lastReleasedAt;
-        $rolledBack = false;
-
-        if ($broken || $connection->broken) {
-            $this->destroy($connection, CloseReason::Broken);
-
-            return;
-        }
-
-        try {
-            if ($connection->pdo()->inTransaction()) {
-                $connection->pdo()->rollBack();
-                $rolledBack = true;
-                $this->rollbacksOnReleaseTotal++;
-                $this->events->logger()->warning(
-                    'swoole_pool: соединение возвращено с открытой транзакцией — выполнен ROLLBACK',
-                    ['pool' => $this->key->label, 'connection' => $connection->id, 'cid' => $this->api->cid()],
-                );
-                $this->events->emit(fn(): RolledBackOnRelease => new RolledBackOnRelease(
-                    $this->key->label,
-                    $this->api->cid(),
-                    $connection->id,
-                    $viaDefer,
-                ));
-            }
-        } catch (Throwable $e) {
-            $this->events->logger()->error('swoole_pool: ROLLBACK при возврате соединения не удался', [
-                'pool' => $this->key->label,
-                'connection' => $connection->id,
-                'exception' => $e,
-            ]);
-            $this->destroy($connection, CloseReason::RollbackFailed);
-
-            return;
-        }
-
-        if ($this->closing || $this->draining) {
-            $this->destroy($connection, $this->closing ? CloseReason::PoolClosed : CloseReason::Drained);
-
-            return;
-        }
-
-        $now = $this->clock->now();
-        $reason = $connection->expiredReason($this->config, $now);
+        // До решения судьбы соединение числится занятым: ROLLBACK и DISCARD ALL уступают управление, и close()
+        // должен его дождаться, а не закрыть пул у него за спиной.
+        $cid = $this->api->cid();
+        $this->enterHeld($cid);
+        [$reason, $rolledBack] = $this->prepareForIdle($connection, $broken, $viaDefer);
+        $this->leaveHeld($cid);
+        $this->inUse--;
 
         if ($reason !== null) {
             $this->destroy($connection, $reason);
@@ -216,21 +203,7 @@ final class Pool
             return;
         }
 
-        if ($this->config->resetOnRelease === ResetPolicy::Discard) {
-            try {
-                $connection->pdo()->exec('DISCARD ALL');
-            } catch (Throwable $e) {
-                $this->events->logger()->error('swoole_pool: DISCARD ALL при возврате соединения не удался', [
-                    'pool' => $this->key->label,
-                    'connection' => $connection->id,
-                    'exception' => $e,
-                ]);
-                $this->destroy($connection, CloseReason::ResetFailed);
-
-                return;
-            }
-        }
-
+        $now = $this->clock->now();
         $connection->lastReleasedAt = $now;
         $this->idle[] = $connection;
         $this->slots->release();
@@ -238,7 +211,7 @@ final class Pool
 
         $this->events->emit(fn(): LeaseReleased => new LeaseReleased(
             $this->key->label,
-            $this->api->cid(),
+            $cid,
             $connection->id,
             $now - $heldSince,
             $rolledBack,
@@ -281,14 +254,25 @@ final class Pool
                 }
             }
 
+            // Сначала из idle, потом закрывать: слушатель ConnectionClosed может уступить управление, и acquire()
+            // другой корутины не должен застать в стеке ни закрываемое соединение, ни дыру в индексах.
+            $closing = [];
+
             foreach ($toClose as $index => $reason) {
-                $connection = $this->idle[$index];
+                $closing[] = [$this->idle[$index], $reason];
                 unset($this->idle[$index]);
-                $this->destroy($connection, $reason, releaseSlot: false);
             }
 
-            if ($toClose !== []) {
-                $this->idle = array_values($this->idle);
+            $this->idle = array_values($this->idle);
+
+            // Сокеты — сразу все: пока слушатель уступает управление, другая корутина может открыть новое
+            // соединение на освободившееся место, и физических не должно стать больше size.
+            foreach ($closing as [$connection]) {
+                $connection->close();
+            }
+
+            foreach ($closing as [$connection, $reason]) {
+                $this->destroy($connection, $reason, releaseSlot: false);
             }
 
             $this->warmUp();
@@ -300,22 +284,16 @@ final class Pool
     /** Открывает соединения до min_idle, не превышая size и не ожидая занятых слотов. */
     public function warmUp(): void
     {
-        if ($this->draining || $this->closing || $this->closed) {
-            return;
-        }
-
         while (count($this->idle) + $this->inUse + $this->connecting < $this->config->minIdle) {
-            if (!$this->slots->tryAcquire()) {
+            // На каждом шаге: возврат слота в конце предыдущего будит ждущую корутину, а та может начать close() или
+            // drain().
+            if ($this->draining || $this->closing || $this->closed || !$this->slots->tryAcquire()) {
                 return;
             }
 
-            $this->connecting++;
-
             try {
-                $connection = $this->factory->open($this->nextId++);
+                $connection = $this->open();
             } catch (Throwable $e) {
-                $this->connecting--;
-                $this->slots->release();
                 $this->events->logger()->warning('swoole_pool: прогрев пула не удался', [
                     'pool' => $this->key->label,
                     'exception' => $e,
@@ -324,17 +302,14 @@ final class Pool
                 return;
             }
 
-            $this->connecting--;
-            $this->createdTotal++;
-            $this->serverVersion ??= $connection->serverVersion;
-            $this->events->emit(fn(): ConnectionOpened => new ConnectionOpened(
-                $this->key->label,
-                $connection->id,
-                $this->clock->now() - $connection->createdAt,
-            ));
-
             if ($this->isClosing()) {
-                $this->destroy($connection, CloseReason::PoolClosed, releaseSlot: true);
+                $this->destroy($connection, CloseReason::PoolClosed);
+
+                return;
+            }
+
+            if ($this->isDraining()) {
+                $this->destroy($connection, CloseReason::Drained);
 
                 return;
             }
@@ -372,6 +347,7 @@ final class Pool
     /**
      * Закрывает простаивающие сразу, занятые — как только их вернут (release видит closing),
      * ждёт возврата до drainTimeout, затем будит ожидающих acquire ошибкой PoolClosed. Идемпотентно.
+     * Lease вызывающей корутины пул не видит и ждёт его, как чужой: PoolRegistry::closeAll() их сначала возвращает.
      */
     public function close(float $drainTimeout = 5.0): void
     {
@@ -379,30 +355,117 @@ final class Pool
             return;
         }
 
+        $cid = $this->api->cid();
+
+        if ($this->isClosing()) {
+            $this->awaitClose($cid, $drainTimeout);
+
+            return;
+        }
+
         $this->closing = true;
+        $this->closingCid = $cid;
+
+        // Ожидание прерываемо (Coroutine::cancel($cid, true) бросает из sleep): закрытие всё равно доводится до
+        // конца, иначе пул навсегда остался бы закрывающимся, а следующие close() только ждали бы его.
+        try {
+            $this->stopTimer();
+
+            while (($connection = array_pop($this->idle)) !== null) {
+                $this->destroy($connection, CloseReason::PoolClosed, releaseSlot: false);
+            }
+
+            $deadline = $this->clock->now() + $drainTimeout;
+
+            // Вне корутины ждать нечего: пока процесс спит в usleep, ни одна корутина соединение не вернёт.
+            while (
+                !$this->isClosed()
+                && $this->api->inCoroutine()
+                && $this->heldElsewhere($cid) > 0
+                && $this->clock->now() < $deadline
+            ) {
+                $this->api->sleep(0.05);
+            }
+        } finally {
+            $this->finishClose($cid);
+        }
+    }
+
+    /** Закрытие уже начато: второй PoolClosed не нужен, вызывающий дожидается закрытого пула — если есть чем и кого. */
+    private function awaitClose(int $cid, float $drainTimeout): void
+    {
+        // Та же корутина (слушатель внутри первого close()) ждала бы сама себя, а корутина, чей токен первый close()
+        // ждёт (слушатель внутри пула), — взаимно с ним.
+        if ($cid === $this->closingCid || ($this->heldInside[$cid] ?? 0) > 0) {
+            return;
+        }
+
+        // Вне корутины, пока ждём, не продолжится ни одна корутина — и первый закрывающий тоже: доводим за него, и
+        // токены, что он держит внутри пула, остаются его.
+        if (!$this->api->inCoroutine()) {
+            $this->finishClose($this->closingCid ?? $cid);
+
+            return;
+        }
+
+        $deadline = $this->clock->now() + $drainTimeout;
+
+        // Срок второго закрывающего тоже обязателен, как и его прерванное ожидание: первый мог застрять (drainTimeout
+        // INF, зависший слушатель), а пул, так и не закрытый, реестр отдавал бы дальше, и каждый acquire() получал бы
+        // PoolClosed.
+        try {
+            while (!$this->closed && $this->clock->now() < $deadline) {
+                $this->api->sleep(0.05);
+            }
+        } finally {
+            $this->finishClose($this->closingCid ?? $cid);
+        }
+    }
+
+    private function finishClose(int $cid): void
+    {
+        if ($this->closed) {
+            return;
+        }
+
+        // Сразу: слушатель ConnectionClosed ниже может снова позвать close().
+        $this->closed = true;
         $this->stopTimer();
 
         while (($connection = array_pop($this->idle)) !== null) {
             $this->destroy($connection, CloseReason::PoolClosed, releaseSlot: false);
         }
 
-        $deadline = $this->clock->now() + $drainTimeout;
-
-        while ($this->inUse > 0 && $this->clock->now() < $deadline) {
-            $this->api->sleep(0.05);
-        }
-
         $this->slots->close();
-        $this->closed = true;
+        $heldByCloser = $this->heldInside[$cid] ?? 0;
 
-        if ($this->inUse > 0) {
+        if ($this->heldElsewhere($cid) > 0) {
             $this->events->logger()->warning('swoole_pool: пул закрыт, пока соединения ещё на руках', [
                 'pool' => $this->key->label,
                 'in_use' => $this->inUse,
+                'connecting' => $this->connecting,
+                'held_by_closer' => $heldByCloser,
             ]);
         }
 
         $this->events->emit(fn(): PoolClosed => new PoolClosed($this->key->label, $this->stats()));
+    }
+
+    private function heldElsewhere(int $cid): int
+    {
+        return $this->inUse + $this->connecting - ($this->heldInside[$cid] ?? 0);
+    }
+
+    private function enterHeld(int $cid): void
+    {
+        $this->heldInside[$cid] = ($this->heldInside[$cid] ?? 0) + 1;
+    }
+
+    private function leaveHeld(int $cid): void
+    {
+        if (--$this->heldInside[$cid] === 0) {
+            unset($this->heldInside[$cid]);
+        }
     }
 
     public function isClosed(): bool
@@ -414,6 +477,88 @@ final class Pool
     private function isClosing(): bool
     {
         return $this->closing;
+    }
+
+    /**
+     * Откат и сброс сессии перед возвратом в idle.
+     *
+     * @return array{?CloseReason, bool} причина закрыть соединение вместо возврата (null — вернуть) и был ли откат
+     */
+    private function prepareForIdle(PhysicalConnection $connection, bool $broken, bool $viaDefer): array
+    {
+        if ($broken || $connection->broken) {
+            return [CloseReason::Broken, false];
+        }
+
+        $rolledBack = false;
+
+        try {
+            if ($connection->pdo()->inTransaction()) {
+                $connection->pdo()->rollBack();
+                $rolledBack = true;
+                $this->rollbacksOnReleaseTotal++;
+                $this->events->logger()->warning(
+                    'swoole_pool: соединение возвращено с открытой транзакцией — выполнен ROLLBACK',
+                    ['pool' => $this->key->label, 'connection' => $connection->id, 'cid' => $this->api->cid()],
+                );
+                $this->events->emit(fn(): RolledBackOnRelease => new RolledBackOnRelease(
+                    $this->key->label,
+                    $this->api->cid(),
+                    $connection->id,
+                    $viaDefer,
+                ));
+            }
+        } catch (Throwable $e) {
+            $this->events->logger()->error('swoole_pool: ROLLBACK при возврате соединения не удался', [
+                'pool' => $this->key->label,
+                'connection' => $connection->id,
+                'exception' => $e,
+            ]);
+
+            return [CloseReason::RollbackFailed, $rolledBack];
+        }
+
+        $reason = $this->shutdownReason() ?? $connection->expiredReason($this->config, $this->clock->now());
+
+        if ($reason !== null) {
+            return [$reason, $rolledBack];
+        }
+
+        if ($this->config->resetOnRelease === ResetPolicy::Discard) {
+            try {
+                $connection->pdo()->exec('DISCARD ALL');
+            } catch (Throwable $e) {
+                $this->events->logger()->error('swoole_pool: DISCARD ALL при возврате соединения не удался', [
+                    'pool' => $this->key->label,
+                    'connection' => $connection->id,
+                    'exception' => $e,
+                ]);
+
+                return [CloseReason::ResetFailed, $rolledBack];
+            }
+        }
+
+        // DISCARD ALL уступал управление: за это время мог начаться close() или drain().
+        return [$this->shutdownReason(), $rolledBack];
+    }
+
+    private function shutdownReason(): ?CloseReason
+    {
+        if ($this->isClosing()) {
+            return CloseReason::PoolClosed;
+        }
+
+        return $this->isDraining() ? CloseReason::Drained : null;
+    }
+
+    /** @throws PoolClosedException возвращает взятый токен, если другая корутина уже начала close() */
+    private function refuseIfClosing(): void
+    {
+        if ($this->isClosing()) {
+            $this->slots->release();
+
+            throw PoolClosedException::forPool($this->key->label);
+        }
     }
 
     private function stopTimer(): void
@@ -472,24 +617,162 @@ final class Pool
             acquireTimeoutsTotal: $this->acquireTimeoutsTotal,
             rollbacksOnReleaseTotal: $this->rollbacksOnReleaseTotal,
             validationFailuresTotal: $this->validationFailuresTotal,
+            connectTimeoutsTotal: $this->connectTimeoutsTotal,
         );
     }
 
+    /**
+     * Открывает соединение на уже взятом токене; при любой ошибке токен возвращается.
+     *
+     * Хук pdo_pgsql ждёт ответа сервера на подключение без срока: его цикл опроса не видит ни
+     * connect_timeout libpq, ни PDO::ATTR_TIMEOUT, — и зависший Postgres/pgbouncer навсегда занял бы слот,
+     * а воркер не завершился бы при рецикле. Срок держит таймер, прерывающий ожидание корутины. Он
+     * периодический: если в момент срабатывания ожидание прервать нельзя (файловый ввод-вывод в стороннем
+     * драйвере), попытка повторяется через тот же срок. Снимается таймер раньше, чем корутина снова уступит
+     * планировщику, поэтому следующий её ввод-вывод он не прервёт.
+     *
+     * Таймаутом считается отказ подключения (08006) после сработавшего cancel(). cancel() бывает успешным впустую —
+     * ожидание ответа на SET NAMES драйвер Swoole возобновляет, — но ошибка запроса приходит с кодом сервера или
+     * HY000 и остаётся своей. Текст ошибки не опора: с несколькими адресами хоста libpq копит в нём прошлые попытки.
+     *
+     * @throws ConnectTimeoutException
+     * @throws \Doctrine\DBAL\Driver\Exception
+     */
+    private function open(): PhysicalConnection
+    {
+        $api = $this->api;
+        $cid = $api->cid();
+        $startedAt = $this->clock->now();
+        $timerId = null;
+        $cancelled = false;
+        $this->connecting++;
+        $this->enterHeld($cid);
+
+        try {
+            // Внутренний finally снимает таймер раньше внешнего catch: слушатели ConnectTimedOut делают свой
+            // ввод-вывод, и периодический таймер не должен его прерывать.
+            try {
+                // Без срока (.inf) таймер не нужен вовсе.
+                if (
+                    $api instanceof CancellableCoroutineApi
+                    && $api->inCoroutine()
+                    && is_finite($this->config->connectTimeout)
+                ) {
+                    $timerId = $api->tick(
+                        $this->config->connectTimeout,
+                        static function () use ($api, $cid, &$cancelled): void {
+                            // Отмена уже дошла. Если корутина в SET NAMES, драйвер Swoole снова встаёт в ожидание,
+                            // и повторные отмены лишь гоняли бы её туда и обратно.
+                            if ($cancelled) {
+                                return;
+                            }
+
+                            // Swoole переключается на прерванную корутину внутри cancel(), до его возврата:
+                            // её catch должен застать флаг уже поднятым.
+                            $cancelled = true;
+                            $cancelled = $api->cancel($cid);
+                        },
+                    );
+
+                    if ($timerId === null) {
+                        $this->warnDeadlineUnarmed();
+                    }
+                }
+
+                $connection = $this->factory->open($this->nextId++);
+            } finally {
+                if ($timerId !== null) {
+                    $api->clearTimer($timerId);
+                }
+            }
+        } catch (Throwable $e) {
+            // До release(): возврат токена сразу переключает на ждущую его корутину, и её работа до следующей
+            // уступки попала бы в это время.
+            $waited = $this->clock->now() - $startedAt;
+            $this->leaveHeld($cid);
+            $this->connecting--;
+            $this->slots->release();
+
+            if (!$cancelled || !self::isConnectFailure($e)) {
+                throw $e;
+            }
+
+            $this->connectTimeoutsTotal++;
+            $this->events->emit(fn(): ConnectTimedOut => new ConnectTimedOut(
+                $this->key->label,
+                $cid,
+                $waited,
+                $this->stats(),
+            ));
+
+            throw ConnectTimeoutException::afterWaiting($this->key->label, $waited, $this->config->connectTimeout, $e);
+        }
+
+        $this->createdTotal++;
+        $this->serverVersion ??= $connection->serverVersion;
+        // Слушатель может уступить управление: до возврата соединение числится открывающимся, иначе токен на
+        // это время выпал бы из учёта и close() его не дождался бы.
+        $this->events->emit(fn(): ConnectionOpened => new ConnectionOpened(
+            $this->key->label,
+            $connection->id,
+            $this->clock->now() - $connection->createdAt,
+        ));
+        $this->leaveHeld($cid);
+        $this->connecting--;
+
+        return $connection;
+    }
+
+    private static function isConnectFailure(Throwable $e): bool
+    {
+        for ($current = $e; $current !== null; $current = $current->getPrevious()) {
+            if ($current instanceof PDOException) {
+                return ($current->errorInfo[0] ?? null) === '08006';
+            }
+        }
+
+        return false;
+    }
+
+    /** @throws PoolClosedException пока шли проверка или коннект, другая корутина начала close() */
     private function handOut(PhysicalConnection $connection, float $startedAt, bool $fromIdle): PhysicalConnection
     {
+        if ($this->isClosing()) {
+            $this->destroy($connection, CloseReason::PoolClosed);
+
+            throw PoolClosedException::forPool($this->key->label);
+        }
+
         $connection->uses++;
         $this->inUse++;
         $this->acquiredTotal++;
         // lastReleasedAt переиспользуется как «взято в», чтобы LeaseReleased знал время удержания.
         $connection->lastReleasedAt = $this->clock->now();
 
+        if (!$this->events->enabled()) {
+            return $connection;
+        }
+
+        $cid = $this->api->cid();
+        $this->enterHeld($cid);
         $this->events->emit(fn(): LeaseAcquired => new LeaseAcquired(
             $this->key->label,
-            $this->api->cid(),
+            $cid,
             $connection->id,
             $connection->lastReleasedAt - $startedAt,
             $fromIdle,
         ));
+        $this->leaveHeld($cid);
+
+        // Слушатель закрыл пул: close() этого токена не ждал, и выдавать соединение закрытого пула нельзя.
+        if ($this->closing) {
+            $connection->uses--;
+            $this->inUse--;
+            $this->acquiredTotal--;
+            $this->destroy($connection, CloseReason::PoolClosed);
+
+            throw PoolClosedException::forPool($this->key->label);
+        }
 
         return $connection;
     }
@@ -502,6 +785,12 @@ final class Pool
             return true;
         }
 
+        // Пока идёт SELECT 1, соединение уже не в idle, но ещё не выдано: учёт его как занятого держит
+        // инварианты, а close() его дожидается.
+        $cid = $this->api->cid();
+        $this->inUse++;
+        $this->enterHeld($cid);
+
         try {
             $connection->pdo()->query('SELECT 1');
 
@@ -510,6 +799,37 @@ final class Pool
             $this->validationFailuresTotal++;
 
             return false;
+        } finally {
+            $this->leaveHeld($cid);
+            $this->inUse--;
+        }
+    }
+
+    private function warnDeadlineUnarmed(): void
+    {
+        if ($this->deadlineUnarmedWarned) {
+            return;
+        }
+
+        $this->deadlineUnarmedWarned = true;
+        $this->events->logger()->warning(
+            'swoole_pool: таймер connect_timeout не взведён, подключение ждёт без срока',
+            ['pool' => $this->key->label],
+        );
+    }
+
+    /** Токен остаётся за этим acquire(): пока слушатели ConnectionClosed уступают управление, он числится занятым. */
+    private function destroyHeld(PhysicalConnection $connection, CloseReason $reason): void
+    {
+        $cid = $this->api->cid();
+        $this->inUse++;
+        $this->enterHeld($cid);
+
+        try {
+            $this->destroy($connection, $reason, releaseSlot: false);
+        } finally {
+            $this->leaveHeld($cid);
+            $this->inUse--;
         }
     }
 

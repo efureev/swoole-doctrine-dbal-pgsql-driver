@@ -31,7 +31,7 @@ explicit scheme. That is why the pool is supplied by the middleware, not only by
 | `driver_class` already set | remove it — the bundle injects it |
 | `wrapper_class` does not extend `CoroutineSafeConnection` | extend it or remove `wrapper_class` |
 | pool options in `doctrine...options.pool` | move them to `swoole_doctrine_pool` |
-| `replica`/`primary` | replicas are not supported in 3.0 |
+| `replica`/`primary` | replicas are not supported |
 
 ## Recommended `doctrine.yaml`
 

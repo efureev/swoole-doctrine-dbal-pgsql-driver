@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SwooleDoctrinePool\Tests\Unit\Fake;
 
+use Closure;
 use Override;
 use PDO;
 use PDOException;
@@ -22,6 +23,8 @@ final class FakePdo extends PDO
     public bool $inTransaction = false;
     public string $serverVersion = '17.2';
     public string $lastInsertId = '42';
+    /** @var ?Closure(string): void вызывается на каждом обращении к серверу — имитация переключения корутин */
+    public ?Closure $onCall = null;
 
     // phpcs:ignore Generic.CodeAnalysis.UselessOverridingMethod.Found
     public function __construct()
@@ -110,6 +113,10 @@ final class FakePdo extends PDO
     private function record(string $entry): void
     {
         $method = explode(':', $entry, 2)[0];
+
+        if ($this->onCall !== null) {
+            ($this->onCall)($method);
+        }
 
         if (isset($this->failOn[$method])) {
             $this->log[] = $entry . ' [failed]';

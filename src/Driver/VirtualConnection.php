@@ -21,6 +21,8 @@ use SwooleDoctrinePool\Pool\LostConnectionClassifier;
 use SwooleDoctrinePool\Pool\Pool;
 use SwooleDoctrinePool\Pool\PoolKey;
 
+use function getmypid;
+
 /**
  * Driver-level соединение, которое DBAL-обёртка держит всю свою жизнь. Само по себе ничего не
  * подключает: каждый вызов уходит в lease текущей корутины (берётся лениво), а вне корутины —
@@ -31,6 +33,8 @@ final class VirtualConnection implements DriverConnection
     private ?Pool $pool = null;
     private ?Lease $directLease = null;
     private int $directLeaseId = 0;
+    /** Процесс, которому принадлежат $pool и $directLease. */
+    private int $pid;
 
     /** @param Closure(): Pool $poolResolver */
     public function __construct(
@@ -41,10 +45,12 @@ final class VirtualConnection implements DriverConnection
         private readonly CoroutineApi $api,
         private readonly LostConnectionClassifier $classifier,
     ) {
+        $this->pid = (int)getmypid();
     }
 
     public function __destruct()
     {
+        $this->forgetInherited();
         $this->directLease?->release();
     }
 
@@ -57,6 +63,7 @@ final class VirtualConnection implements DriverConnection
     public function currentLease(): ?Lease
     {
         if (!$this->api->inCoroutine()) {
+            $this->forgetInherited();
             $lease = $this->directLease;
 
             return $lease !== null && !$lease->isReleased() ? $lease : null;
@@ -169,6 +176,8 @@ final class VirtualConnection implements DriverConnection
             }
         }
 
+        $this->forgetInherited();
+
         // Закрытый пул (console.terminate, worker_stop) не воскресает: реестр отдаст новый.
         if ($this->pool === null || $this->pool->isClosed()) {
             $this->pool = ($this->poolResolver)();
@@ -177,9 +186,29 @@ final class VirtualConnection implements DriverConnection
         return $this->binder->acquire($this->pool);
     }
 
+    /**
+     * После fork пул и прямое соединение принадлежат родителю, а сокеты у процессов общие: воркер берёт свои, а
+     * унаследованные бросает, как PoolRegistry::guardProcess(), — без release(): ROLLBACK и возврат в пул ушли бы в
+     * чужую сессию. Саму сессию родителя это не спасает: освобождая PDO, libpq шлёт Terminate. Поэтому к БД до fork
+     * не обращаются.
+     */
+    private function forgetInherited(): void
+    {
+        $pid = (int)getmypid();
+
+        if ($pid === $this->pid) {
+            return;
+        }
+
+        $this->pid = $pid;
+        $this->pool = null;
+        $this->directLease = null;
+    }
+
     /** @throws DriverException */
     private function directLease(): Lease
     {
+        $this->forgetInherited();
         $lease = $this->directLease;
 
         if ($lease !== null && !$lease->isReleased() && !$lease->isBroken()) {

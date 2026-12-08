@@ -5,11 +5,16 @@ declare(strict_types=1);
 namespace SwooleDoctrinePool\Tests\Unit\Pool;
 
 use Doctrine\DBAL\Driver\PDO\Exception;
+use Doctrine\DBAL\Exception\ConnectionException;
 use PDOException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use SwooleDoctrinePool\Exception\AcquireTimeoutException;
+use SwooleDoctrinePool\Exception\ConnectTimeoutException;
+use SwooleDoctrinePool\Exception\PoolClosedException;
+use SwooleDoctrinePool\Exception\PoolExhaustedException;
 use SwooleDoctrinePool\Pool\LostConnectionClassifier;
 
 #[CoversClass(LostConnectionClassifier::class)]
@@ -47,6 +52,34 @@ final class LostConnectionClassifierTest extends TestCase
         $outer = new RuntimeException('wrapped', 0, $inner);
 
         self::assertTrue((new LostConnectionClassifier())->isLost($outer));
+    }
+
+    /** Повтор «потерянного» при недоступном Postgres только множит зависшие коннекты. */
+    public function testAPoolThatCouldNotHandOutAConnectionLostNothing(): void
+    {
+        $interrupted = new PDOException('SQLSTATE[08006] [7] ');
+        $interrupted->errorInfo = ['08006', 7, ''];
+        $classifier = new LostConnectionClassifier();
+
+        self::assertFalse($classifier->isLost(ConnectTimeoutException::afterWaiting('pool', 0.5, 0.5, $interrupted)));
+        self::assertFalse($classifier->isLost(AcquireTimeoutException::afterWaiting('pool', 5.0, 10, 3)));
+        self::assertFalse($classifier->isLost(PoolClosedException::forPool('pool')));
+        self::assertFalse($classifier->isLost(new RuntimeException(
+            'wrapped',
+            0,
+            ConnectTimeoutException::afterWaiting('pool', 0.5, 0.5, $interrupted),
+        )));
+        self::assertFalse(
+            $classifier->isLost(new ConnectionException(
+                ConnectTimeoutException::afterWaiting('pool', 0.5, 0.5, $interrupted),
+                null,
+            )),
+            'В DBAL-обёртке — той, что ловит приложение',
+        );
+        self::assertFalse($classifier->isLost(new PoolExhaustedException(
+            AcquireTimeoutException::afterWaiting('pool', 5.0, 10, 3),
+            null,
+        )));
     }
 
     public function testAnUnrelatedExceptionIsNotLost(): void

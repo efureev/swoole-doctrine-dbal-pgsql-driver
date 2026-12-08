@@ -17,8 +17,13 @@
 | `LeaseReleased` | `poolLabel`, `cid`, `connectionId`, `heldSeconds`, `rolledBack`, `viaDefer` | соединение вернулось в idle |
 | `RolledBackOnRelease` | `poolLabel`, `cid`, `connectionId`, `viaDefer` | при возврате была открытая транзакция — откачена. Почти всегда баг обработчика |
 | `AcquireTimedOut` | `poolLabel`, `cid`, `waitedSeconds`, `stats` | `acquire_timeout` истёк |
+| `ConnectTimedOut` | `poolLabel`, `cid`, `waitedSeconds`, `stats` | подключение прервано по `connect_timeout`; `stats` — уже после возврата слота |
 
-`poolLabel` — `user@host:port/dbname`, без пароля.
+`poolLabel` — `user@host:port/dbname`, без пароля; с `?application_name=…`, если он задан.
+
+`LeaseAcquired` не обязательно парен `LeaseReleased`: соединение, закрытое при возврате (сломано, просрочено, пул
+закрывается) или отозванное, когда слушатель `LeaseAcquired` закрыл пул, даёт только `ConnectionClosed`. Число
+занятых соединений берите из `PoolStats::$inUse`, а не из разности событий.
 
 Пример подписчика (Symfony):
 

@@ -10,11 +10,17 @@ use SwooleDoctrinePool\Config\ResetPolicy;
 use Symfony\Component\Config\Definition\Builder\NodeDefinition;
 use Symfony\Component\Config\Definition\Builder\TreeBuilder;
 use Symfony\Component\Config\Definition\ConfigurationInterface;
+use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 
 use function array_map;
+use function is_array;
+use function is_nan;
+use function is_float;
 use function is_int;
 use function is_numeric;
 use function is_string;
+use function sprintf;
+use function var_export;
 
 final class Configuration implements ConfigurationInterface
 {
@@ -33,8 +39,9 @@ final class Configuration implements ConfigurationInterface
     }
 
     /**
-     * Только min()/max()/enum на скалярах: пользовательский validate() на числовом узле получает
-     * подставное значение вместо %env(...)% и отвергает корректную конфигурацию.
+     * Проверки скаляров обязаны пропускать то, что узел получает вместо %env(...)%: строку-плейсхолдер или
+     * заготовку типа (0, 0.0). Иначе отвергается корректная конфигурация. NaN и -INF отсекаются до нормализации
+     * ключей: NaN Symfony принимает за плейсхолдер (NaN !== NaN) и проверки к нему не применяет.
      */
     private function connectionsNode(): NodeDefinition
     {
@@ -45,6 +52,10 @@ final class Configuration implements ConfigurationInterface
                 'Имена DBAL-соединений DoctrineBundle (doctrine.dbal.connections.*), которые переводятся на пул. '
                 . 'Ключ — имя соединения; значение ~ даёт все настройки по умолчанию.'
             )
+            ->beforeNormalization()
+                ->ifArray()
+                ->then(self::rejectNonFinite(...))
+            ->end()
             ->useAttributeAsKey('name')
             ->normalizeKeys(false)
             ->arrayPrototype()
@@ -78,6 +89,16 @@ final class Configuration implements ConfigurationInterface
                         )
                         ->min(0.001)
                         ->defaultValue(PoolConfig::DEFAULT_ACQUIRE_TIMEOUT)
+                    ->end()
+                    ->floatNode('connect_timeout')
+                        ->info(
+                            'Секунды на установку физического соединения (TCP, TLS, аутентификация); по истечении '
+                            . 'ожидание прерывается, слот возвращается в пул — ConnectionException. Действует в '
+                            . 'корутинах и только на подключение: ответ на запрос под хуком pdo_pgsql не прервать. '
+                            . 'PDO::ATTR_TIMEOUT под хуком не работает.'
+                        )
+                        ->min(PoolConfig::MIN_CONNECT_TIMEOUT)
+                        ->defaultValue(PoolConfig::DEFAULT_CONNECT_TIMEOUT)
                     ->end()
                     ->integerNode('max_lifetime')
                         ->info(
@@ -132,6 +153,7 @@ final class Configuration implements ConfigurationInterface
                             . 'при возврате соединений (живой таймер мешает завершению команд и демонов).'
                         )
                         ->min(0)
+                        ->max(1_000_000_000_000_000)
                         ->defaultValue(PoolConfig::DEFAULT_MAINTENANCE_INTERVAL)
                     ->end()
                 ->end()
@@ -168,5 +190,37 @@ final class Configuration implements ConfigurationInterface
         }
 
         return !is_numeric($value) || (float)$value >= 0.0;
+    }
+
+    /**
+     * Своё исключение, а не thenInvalid(): тот печатает значение через json_encode(), и INF выходит пустым.
+     *
+     * @param array<array-key, mixed> $connections
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function rejectNonFinite(array $connections): array
+    {
+        foreach ($connections as $name => $connection) {
+            if (!is_array($connection)) {
+                continue;
+            }
+
+            foreach ($connection as $key => $value) {
+                // .inf — «никогда» или «без срока»; целочисленные узлы отвергнут его сами. NaN не значит ничего ни у
+                // одного ключа, а -INF проверки ниже показали бы без значения: json_encode его не печатает.
+                if (is_float($value) && (is_nan($value) || $value === -INF)) {
+                    throw new InvalidConfigurationException(sprintf(
+                        '%s.connections.%s.%s: ожидается число, получено %s.',
+                        self::ALIAS,
+                        $name,
+                        $key,
+                        var_export($value, true),
+                    ));
+                }
+            }
+        }
+
+        return $connections;
     }
 }

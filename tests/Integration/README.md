@@ -41,6 +41,7 @@ composer down
 | `LeaseTest::…TwoDsns…` | пул на DSN | один пул в реестре |
 | `ResilienceTest::…KilledBackend…` | `ConnectionLost`, соединение не переиспользуется, состояние транзакции сброшено | не помечать broken / не апгрейдить 08006 |
 | `ResilienceTest::…ExhaustionTimesOut…` | `PoolExhaustedException` по `acquire_timeout`, реактор не заблокирован | `usleep` вместо `Channel::pop` |
+| `ResilienceTest::…NeverAnswers…ConnectTimeout…` | коннект к молчащему серверу прерывается по `connect_timeout`, слот возвращается, реактор не заблокирован, корутина дальше работает с БД | убрать таймер из `Pool::open()` или не возвращать токен при ошибке коннекта |
 | `ResilienceTest::…WaiterIsWoken…` | release будит ожидающего | не возвращать токен при release |
 | `ResilienceTest::…KilledWhileIdle` | `validate_idle_after` ловит мёртвое idle-соединение | убрать `SELECT 1` |
 | `ResilienceTest::…ClosedByMaintenance` | обслуживание закрывает сверх `min_idle` | сломать `maintain()` |

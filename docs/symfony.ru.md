@@ -29,7 +29,7 @@
 | `driver_class` уже задан | уберите — его подставляет бандл |
 | `wrapper_class` не наследует `CoroutineSafeConnection` | наследуйте её или уберите `wrapper_class` |
 | опции пула в `doctrine...options.pool` | перенесите в `swoole_doctrine_pool` |
-| `replica`/`primary` | replicas в 3.0 не поддерживаются |
+| `replica`/`primary` | replicas не поддерживаются |
 
 ## Рекомендации к `doctrine.yaml`
 

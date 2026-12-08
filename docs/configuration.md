@@ -15,6 +15,7 @@ swoole_doctrine_pool:
       size: 10
       min_idle: 0
       acquire_timeout: 5.0
+      connect_timeout: 2.0
       max_lifetime: 3600
       idle_timeout: 300
       max_uses: 0
@@ -32,10 +33,13 @@ The same keys under `driverOptions['pool']` of the DBAL parameters:
 
 ```php
 'driverOptions' => [
-    'pool' => ['size' => 10, 'reset_on_release' => 'discard'],
-    PDO::ATTR_TIMEOUT => 5,        // integer keys go to PDO untouched
+    'pool' => ['size' => 10, 'connect_timeout' => 1.0, 'reset_on_release' => 'discard'],
 ],
 ```
+
+Integer keys of `driverOptions` (`PDO::ATTR_*`) go to PDO untouched. They cannot bound the connect time:
+the pdo_pgsql built into Swoole honors neither `PDO::ATTR_TIMEOUT` nor `connect_timeout` in the DSN — inside
+a coroutine or outside one. Use the pool key `connect_timeout` instead.
 
 ## Keys
 
@@ -45,6 +49,7 @@ The same keys under `driverOptions['pool']` of the DBAL parameters:
 | `size` | int ≥ 1 | 10 | Maximum number of simultaneously open pool connections **in one worker**. It is also the cap on concurrent DB requests per worker: a lease is held until the end of the HTTP request. `size × workers ≤ max_connections` |
 | `min_idle` | int 0..size | 0 | How many idle connections to keep open. Opened on `swoole.worker_start` (Symfony) or `PoolRegistry::warmUpAll()`; maintained by the reaper |
 | `acquire_timeout` | float > 0, s | 5.0 | How long to wait for a free connection when all `size` are busy. Afterwards — `PoolExhaustedException` (extends `Doctrine\DBAL\Exception\ConnectionException`), no lease is handed out |
+| `connect_timeout` | float ≥ 0.001, s | 2.0 | How long establishing a physical connection may take: TCP, TLS, authentication. Afterwards the wait is cancelled (`Coroutine::cancel()`), the slot goes back to the pool, the application gets `PoolConnectTimeoutException` (a `Doctrine\DBAL\Exception\ConnectionException`, not a `ConnectionLost`) wrapping `ConnectTimeoutException`. Without a deadline a connect to a stalled Postgres/pgbouncer waits forever: it holds the slot and keeps the worker from exiting on recycle. Applies in coroutines only and to the connect only: the answer to a query cannot be interrupted under the hook (see below), so `SET NAMES` for a configured `charset` is outside the deadline. The deadline covers the whole connect, not each address of a multi-host DSN (`host=a,b`): libpq moves to the next host on an error, not on a deadline, so a first host that hangs without a RST never lets it reach the second. No deadline — `.inf` |
 | `max_lifetime` | int ≥ 0, s | 3600 | Lifetime of a physical connection; older ones are closed on release or by maintenance. Survives failover, pgbouncer restarts, backend memory growth. `0` — unlimited |
 | `idle_timeout` | int ≥ 0, s | 300 | Idle longer than this — closed by maintenance, but never below `min_idle`. `0` — never |
 | `max_uses` | int ≥ 0 | 0 | After how many leases to close the connection forcibly. A safety net against session-state leaks under `rollback_only`. `0` — unlimited |
@@ -93,6 +98,7 @@ swoole_doctrine_pool:
       size: 4                  # 4 × 10 workers = 40 per instance; raise only on acquire_timeouts_total
       min_idle: 2              # warm after worker start/recycle (max_request makes recycles frequent)
       acquire_timeout: 2.0     # below the load balancer timeout: a fast 503 beats a queue
+      connect_timeout: 0.5     # an in-network connect takes milliseconds; a stalled Postgres must fail fast
       max_lifetime: 1800
       idle_timeout: 60         # give capacity back after a burst
       validate_idle_after: 5.0
@@ -124,6 +130,7 @@ Swoole side: `worker_num` ≈ CPU cores of the instance (PHP is CPU-bound), a la
 |---|---|
 | `waiting > 0` persistently | `size` is too small — or the hold is too long |
 | `acquire_timeouts_total` grows | same; clients get `PoolExhaustedException` (503) |
+| `connect_timeouts_total` grows | Postgres/pgbouncer does not accept connections in time: overload, network. An exhausted `max_connections` is refused at once (`53300`), and an exhausted pgbouncer pool holds the first query rather than the connect. A bigger `size` will not help |
 | `idle ≈ size` all the time | `size` is oversized; lower it and free Postgres memory |
 | `created_total` grows fast | worker recycles or a short `max_lifetime` |
 | `rollbacks_on_release_total > 0` | handlers leave transactions open — fix the code |
@@ -144,4 +151,19 @@ Otherwise pgBouncer is not needed: the pool already reuses connections, resets s
 
 - `acquire_timeout` below the load balancer / client timeout, otherwise the client leaves before the server
   answers 503.
+- `acquire_timeout + connect_timeout` is the worst-case wait for a slot plus a new connection, service queries
+  excluded (`SET NAMES` when `charset` is set, the `SELECT 1` check of a connection that sat idle — see below). Keep
+  the sum below
+  Swoole's `max_wait_time` (3 s by default): otherwise a recycling worker is killed forcibly together with the
+  requests still waiting for the database. The defaults (5 + 2 s) do not meet this rule — set both in HTTP workers.
+- The pool does not bound the answer to a query already sent: under the pdo_pgsql hook Swoole's driver goes back
+  to waiting after `Coroutine::cancel()`. This includes the service queries — `SET NAMES` on connect, the
+  `SELECT 1` check, `ROLLBACK` and `DISCARD ALL` on release. Long queries are bounded by `statement_timeout`,
+  waiting for a server in pgbouncer by its `query_wait_timeout`; a server that stops answering mid-query holds the
+  coroutine until TCP breaks.
+- Leave `charset` unset if the database encoding is already the one you need: it is an extra query on every
+  connect, and its answer is not covered by `connect_timeout`.
+- `connect_timeout` — with headroom over the usual connect time (single to tens of milliseconds inside one
+  network, up to a hundred with TLS and SCRAM), but well below `acquire_timeout`: while the database is down
+  every attempt holds a slot for the whole deadline.
 - `idle_timeout` below `max_lifetime`; `min_idle` — how many connections you want hot after an idle period.
