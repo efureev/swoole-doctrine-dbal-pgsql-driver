@@ -40,8 +40,8 @@ composer require efureev/swoole-doctrine-dbal-pgsql-driver:^4.0
 `application_name`, она теперь его включает:
 
 ```
-app@db:5432/quiz                        # 3.x
-app@db:5432/quiz?application_name=api   # 4.0
+app@db:5432/app                        # 3.x
+app@db:5432/app?application_name=api   # 4.0
 ```
 
 Без `application_name` метка прежняя. Если он задан, обновите дашборды и алерты, которые фильтруют по метке.
