@@ -89,7 +89,7 @@ Details: [docs/standalone.md](docs/standalone.md).
   transaction.
 - Do not touch the database before the worker starts: a pool inherited across fork is discarded with a warning.
 - `size × number of workers` must fit into Postgres `max_connections`.
-- The connect deadline is the pool's `connect_timeout` (2 s by default). pdo_pgsql under Swoole ignores
+- The connect deadline, host name lookup included, is the pool's `connect_timeout` (2 s by default). pdo_pgsql under Swoole ignores
   `PDO::ATTR_TIMEOUT` and `connect_timeout` in the DSN; in direct mode (outside a coroutine) no deadline applies,
   and the pool never bounds the answer to a query already sent.
 - The package makes DBAL coroutine-safe. The ORM UnitOfWork is still the state of one `EntityManager`:

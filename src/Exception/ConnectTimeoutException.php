@@ -19,11 +19,17 @@ final class ConnectTimeoutException extends AbstractException implements Excepti
     {
         return new self(
             sprintf(
-                'Пул %s: Postgres не установил соединение за %.3f с (connect_timeout %.3f с) — подключение прервано, '
-                . 'слот возвращён в пул. Проверьте доступность Postgres/pgbouncer и сеть.',
+                'Пул %s: %s за %.3f с (connect_timeout %.3f с) — подключение прервано, слот возвращён в пул. '
+                . 'Проверьте %s.',
                 $poolLabel,
+                $previous instanceof HostNotResolvedException
+                    ? 'DNS не разобрал имя сервера'
+                    : 'Postgres не установил соединение',
                 $waited,
                 $timeout,
+                $previous instanceof HostNotResolvedException
+                    ? 'доступность DNS'
+                    : 'доступность Postgres/pgbouncer и сеть',
             ),
             '08001',
             0,

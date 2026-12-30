@@ -44,6 +44,7 @@ final class PoolRegistry
     private readonly Clock $clock;
     private readonly EventEmitter $events;
     private readonly LeaseBinder $binder;
+    private readonly HostResolver $hosts;
     /** @var Closure(int): Slots */
     private readonly Closure $slotsFactory;
 
@@ -59,6 +60,7 @@ final class PoolRegistry
         $this->clock = $clock ?? new MonotonicClock();
         $this->events = new EventEmitter($dispatcher, $logger);
         $this->binder = new LeaseBinder($this->api);
+        $this->hosts = new HostResolver($this->api, $this->clock, $this->events);
         $this->slotsFactory = $slotsFactory ?? static fn(int $size): Slots => new ChannelSlots($size);
     }
 
@@ -80,6 +82,11 @@ final class PoolRegistry
     public function binder(): LeaseBinder
     {
         return $this->binder;
+    }
+
+    public function hosts(): HostResolver
+    {
+        return $this->hosts;
     }
 
     /**
@@ -191,7 +198,7 @@ final class PoolRegistry
         foreach ($pools as $pool) {
             $label = $pool->key->label;
 
-            // Метку делят пулы, отличающиеся только TLS-параметрами или driverOptions. Хеш получает каждый из них:
+            // Метку делят пулы, отличающиеся только hostaddr, TLS-параметрами или driverOptions. Хеш получает каждый:
             // иначе голая метка доставалась бы созданному первым, и после пересоздания ряды метрик менялись бы местами.
             if ($sharing[$label] > 1) {
                 $label .= '#' . substr($pool->key->hash, 0, 8);

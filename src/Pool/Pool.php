@@ -21,6 +21,7 @@ use SwooleDoctrinePool\Event\PoolCreated;
 use SwooleDoctrinePool\Event\RolledBackOnRelease;
 use SwooleDoctrinePool\Exception\AcquireTimeoutException;
 use SwooleDoctrinePool\Exception\ConnectTimeoutException;
+use SwooleDoctrinePool\Exception\HostNotResolvedException;
 use SwooleDoctrinePool\Exception\PoolClosedException;
 use Throwable;
 
@@ -629,11 +630,12 @@ final class Pool
      * а воркер не завершился бы при рецикле. Срок держит таймер, прерывающий ожидание корутины. Он
      * периодический: если в момент срабатывания ожидание прервать нельзя (файловый ввод-вывод в стороннем
      * драйвере), попытка повторяется через тот же срок. Снимается таймер раньше, чем корутина снова уступит
-     * планировщику, поэтому следующий её ввод-вывод он не прервёт.
+     * планировщику, поэтому следующий её ввод-вывод он не прервёт. В срок входит и разбор имени (HostResolver).
      *
-     * Таймаутом считается отказ подключения (08006) после сработавшего cancel(). cancel() бывает успешным впустую —
-     * ожидание ответа на SET NAMES драйвер Swoole возобновляет, — но ошибка запроса приходит с кодом сервера или
-     * HY000 и остаётся своей. Текст ошибки не опора: с несколькими адресами хоста libpq копит в нём прошлые попытки.
+     * Таймаутом считается отказ подключения (08006) или разбора имени после сработавшего cancel(). cancel() бывает
+     * успешным впустую — ожидание ответа на SET NAMES драйвер Swoole возобновляет, — но ошибка запроса приходит с
+     * кодом сервера или HY000 и остаётся своей. Текст ошибки не опора: с несколькими адресами хоста libpq копит в
+     * нём прошлые попытки.
      *
      * @throws ConnectTimeoutException
      * @throws \Doctrine\DBAL\Driver\Exception
@@ -726,6 +728,10 @@ final class Pool
     private static function isConnectFailure(Throwable $e): bool
     {
         for ($current = $e; $current !== null; $current = $current->getPrevious()) {
+            if ($current instanceof HostNotResolvedException) {
+                return true;
+            }
+
             if ($current instanceof PDOException) {
                 return ($current->errorInfo[0] ?? null) === '08006';
             }

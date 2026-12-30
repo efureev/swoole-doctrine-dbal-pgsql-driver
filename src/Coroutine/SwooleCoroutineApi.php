@@ -8,18 +8,27 @@ use ArrayAccess;
 use Closure;
 use Override;
 use Swoole\Coroutine;
+use Swoole\Coroutine\System;
 use Swoole\Runtime;
 use Swoole\Timer;
 use SwooleDoctrinePool\Exception\UnsupportedRuntimeException;
 
+use function array_values;
 use function defined;
 use function extension_loaded;
+use function in_array;
 use function round;
+use function swoole_last_error;
 use function usleep;
 
-final class SwooleCoroutineApi implements CancellableCoroutineApi
+use const STREAM_SOCK_STREAM;
+
+final class SwooleCoroutineApi implements CancellableCoroutineApi, ResolvingCoroutineApi
 {
     private const int MAX_TIMER_MS = 1_000_000_000_000_000_000;
+
+    /** EAI_NONAME, EAI_NODATA, EAI_ADDRFAMILY: DNS ответил, что адреса нет. */
+    private const array NO_ADDRESS = [-2, -5, -9];
 
     public static function create(): CoroutineApi
     {
@@ -91,6 +100,23 @@ final class SwooleCoroutineApi implements CancellableCoroutineApi
     public function cancel(int $cid): bool
     {
         return Coroutine::cancel($cid);
+    }
+
+    /**
+     * Не gethostbyname(): тот не читает search из resolv.conf, и короткие имена (сервисы Kubernetes) не нашлись бы.
+     * Без срока: поток с getaddrinfo() всё равно занят, пока libc не сдастся по настройкам resolv.conf.
+     */
+    #[Override]
+    public function resolveHost(string $host, int $family): ?array
+    {
+        $addresses = System::getaddrinfo($host, $family, STREAM_SOCK_STREAM);
+
+        if ($addresses !== false) {
+            /** @var list<string> */
+            return array_values($addresses);
+        }
+
+        return in_array(swoole_last_error(), self::NO_ADDRESS, true) ? [] : null;
     }
 
     /**

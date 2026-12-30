@@ -18,6 +18,9 @@ use function class_exists;
 use function is_array;
 use function is_int;
 use function is_string;
+use function str_contains;
+use function str_repeat;
+use function substr_count;
 
 /**
  * Подключение через PDO pgsql без штатного Doctrine\DBAL\Driver\PDO\PgSQL\Driver: тот на PHP >= 8.4
@@ -34,6 +37,7 @@ final class PgsqlDriver extends AbstractPostgreSQLDriver
     /** @var list<string> */
     private const array DSN_PARAMS = [
         'host',
+        'hostaddr',
         'port',
         'dbname',
         'sslmode',
@@ -95,6 +99,14 @@ final class PgsqlDriver extends AbstractPostgreSQLDriver
     /** @param array<string, mixed> $params */
     public static function dsn(array $params): string
     {
+        $host = $params['host'] ?? null;
+        $addresses = $params['hostaddr'] ?? null;
+
+        // libpq сопоставляет host и hostaddr попарно: на несколько адресов одного сервера имя нужно повторить.
+        if (is_string($host) && $host !== '' && is_string($addresses) && !str_contains($host, ',')) {
+            $params['host'] = $host . str_repeat(',' . $host, substr_count($addresses, ','));
+        }
+
         $dsn = 'pgsql:';
 
         foreach (self::DSN_PARAMS as $name) {

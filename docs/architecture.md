@@ -24,6 +24,8 @@ Doctrine\DBAL\Connection ── CoroutineSafeConnection        application / ORM
 | `Lease\Lease`, `LeaseSet`, `LeaseBinder` | connection ownership by a coroutine: coroutine context, `defer`, idempotent release |
 | `Pool\Pool` | semaphore + idle stack + accounting; acquire/release/maintain/drain/close |
 | `Pool\Slots` (`ChannelSlots`) | a counting semaphore on `Swoole\Coroutine\Channel`: FIFO waiting with a timeout |
+| `Pool\HostResolver` | resolves the server name before the connect without stopping the worker and keeps the last address for when DNS fails. The name stays in `host`, the addresses go to `hostaddr`; a name not confirmed to have addresses of a single family is left to libpq |
+| `Pool\HostAddresses` | the DNS answers about one name by address family, and whoever waits for them |
 | `Pool\PoolRegistry` | the worker's pools by DSN, the shared `LeaseBinder`, `closeAll()`, statistics, fork protection |
 | `Config\PoolConfig` | settings with validation and coercion of env strings |
 | `Event\*`, `Stats\*` | PSR-14 events, state snapshots |
@@ -134,8 +136,8 @@ no lease bound, no defer registered, no token spent
 **Stalled connect**
 
 ```
-Pool::acquire → token taken → Pool::open: Timer::tick(connect_timeout) → PDO waits for the server
-  → timer: Coroutine::cancel(cid) → the wait is interrupted, PDOException 08006 [7]
+Pool::acquire → token taken → Pool::open: Timer::tick(connect_timeout) → HostResolver waits for DNS → PDO waits for the server
+  → timer: Coroutine::cancel(cid) → the wait is interrupted, PDOException 08006 [7] or HostNotResolvedException
      (could not interrupt — retried after the same period)
   → timer cleared → token returned → ConnectTimedOut(stats) → ConnectTimeoutException → PoolConnectTimeoutException
 a successful connect disarms the timer before the coroutine yields again;

@@ -8,6 +8,8 @@ use Closure;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use Psr\Log\LoggerInterface;
+use SwooleDoctrinePool\Coroutine\CoroutineApi;
 use SwooleDoctrinePool\DBAL\CoroutineSafeConnection;
 use SwooleDoctrinePool\Driver\Driver;
 use SwooleDoctrinePool\Pool\Pool;
@@ -56,12 +58,16 @@ abstract class CoroutineTestCase extends TestCase
     }
 
     /** @param Closure(PoolRegistry): void $body */
-    protected function runInCoroutine(Closure $body, ?EventDispatcherInterface $dispatcher = null): void
-    {
+    protected function runInCoroutine(
+        Closure $body,
+        ?EventDispatcherInterface $dispatcher = null,
+        ?LoggerInterface $logger = null,
+        ?CoroutineApi $api = null,
+    ): void {
         $error = null;
 
-        run(static function () use ($body, $dispatcher, &$error): void {
-            $registry = new PoolRegistry(dispatcher: $dispatcher);
+        run(static function () use ($body, $dispatcher, $logger, $api, &$error): void {
+            $registry = new PoolRegistry($dispatcher, $logger, $api);
 
             try {
                 $body($registry);

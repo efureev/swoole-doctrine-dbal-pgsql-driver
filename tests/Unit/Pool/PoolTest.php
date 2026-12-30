@@ -25,6 +25,7 @@ use SwooleDoctrinePool\Event\PoolCreated;
 use SwooleDoctrinePool\Event\RolledBackOnRelease;
 use SwooleDoctrinePool\Exception\AcquireTimeoutException;
 use SwooleDoctrinePool\Exception\ConnectTimeoutException;
+use SwooleDoctrinePool\Exception\HostNotResolvedException;
 use SwooleDoctrinePool\Exception\PoolClosedException;
 use SwooleDoctrinePool\Pool\CloseReason;
 use SwooleDoctrinePool\Pool\CountingSlots;
@@ -337,6 +338,44 @@ final class PoolTest extends TestCase
         }
 
         self::assertSame(1, $pool->stats()->connectTimeoutsTotal);
+    }
+
+    /** Срок истёк, пока имя разбирал DNS: в тексте должен быть DNS, а не Postgres. */
+    public function testADeadlineReachedWhileResolvingTheHostNamesTheDns(): void
+    {
+        $pool = $this->pool(['connect_timeout' => 0.5]);
+        $this->factory->onOpen = function (): void {
+            $this->api->interruptWith = HostNotResolvedException::interrupted('db');
+            $this->api->runTimers();
+        };
+
+        try {
+            $pool->acquire();
+            self::fail('Ожидался таймаут подключения');
+        } catch (ConnectTimeoutException $e) {
+            self::assertStringContainsString('DNS не разобрал имя сервера', $e->getMessage());
+            self::assertInstanceOf(HostNotResolvedException::class, $e->getPrevious());
+        }
+
+        self::assertSame(1, $pool->stats()->connectTimeoutsTotal);
+        $this->assertInvariant($pool);
+    }
+
+    /** DNS отказал сам, раньше срока: это не таймаут, слот возвращается. */
+    public function testAHostThatDoesNotResolveIsNotReportedAsATimeout(): void
+    {
+        $pool = $this->pool(['size' => 2]);
+        $this->factory->onOpen = static fn(): never => throw HostNotResolvedException::noAddress('db');
+
+        try {
+            $pool->acquire();
+            self::fail('Ожидался отказ разбора имени');
+        } catch (HostNotResolvedException $e) {
+            self::assertSame('08006', $e->getSQLState());
+        }
+
+        self::assertSame(0, $pool->stats()->connectTimeoutsTotal);
+        self::assertSame(2, $this->slots->available());
     }
 
     /** С несколькими адресами хоста libpq кладёт в текст ошибки прошлые попытки — прерванная остаётся 08006. */

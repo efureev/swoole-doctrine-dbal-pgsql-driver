@@ -89,7 +89,7 @@ $server->on('workerStop', static fn() => $registry->closeAll());
   транзакции родителя.
 - Не обращайтесь к БД до старта воркера: пул, унаследованный после fork, будет отброшен с warning.
 - `size × число воркеров` должно укладываться в `max_connections` Postgres.
-- Срок подключения — `connect_timeout` пула (по умолчанию 2 с): pdo_pgsql под Swoole не соблюдает ни
+- Срок подключения вместе с разбором имени сервера — `connect_timeout` пула (по умолчанию 2 с): pdo_pgsql под Swoole не соблюдает ни
   `PDO::ATTR_TIMEOUT`, ни `connect_timeout` в DSN. В прямом режиме (вне корутины) срок не действует, а ответ
   на уже отправленный запрос пул не ограничивает вовсе.
 - Пакет делает coroutine-safe только DBAL. UnitOfWork ORM остаётся состоянием одного `EntityManager`:

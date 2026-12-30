@@ -24,6 +24,8 @@ Doctrine\DBAL\Connection ── CoroutineSafeConnection        приложен�
 | `Lease\Lease`, `LeaseSet`, `LeaseBinder` | владение соединением корутиной: контекст корутины, `defer`, идемпотентный release |
 | `Pool\Pool` | семафор + idle-стек + учёт; acquire/release/maintain/drain/close |
 | `Pool\Slots` (`ChannelSlots`) | счётный семафор на `Swoole\Coroutine\Channel`: FIFO-ожидание с таймаутом |
+| `Pool\HostResolver` | разбирает имя сервера до подключения, не останавливая воркер, и помнит последний адрес на случай отказа DNS. Имя остаётся в `host`, адреса идут в `hostaddr`; имя, у которого не подтверждено, что адреса есть только у одного семейства, оставляет libpq |
+| `Pool\HostAddresses` | ответы DNS об одном имени по семействам адресов и те, кто их ждёт |
 | `Pool\PoolRegistry` | пулы воркера по DSN, общий `LeaseBinder`, `closeAll()`, статистика, защита от fork |
 | `Config\PoolConfig` | настройки с проверкой и приведением строк из env |
 | `Event\*`, `Stats\*` | PSR-14 события, снимки состояния |
@@ -131,8 +133,8 @@ lease не привязан, defer не зарегистрирован, токе
 **Зависший коннект**
 
 ```
-Pool::acquire → токен взят → Pool::open: Timer::tick(connect_timeout) → PDO ждёт ответа сервера
-  → таймер: Coroutine::cancel(cid) → ожидание прервано, PDOException 08006 [7]
+Pool::acquire → токен взят → Pool::open: Timer::tick(connect_timeout) → HostResolver ждёт DNS → PDO ждёт ответа сервера
+  → таймер: Coroutine::cancel(cid) → ожидание прервано, PDOException 08006 [7] или HostNotResolvedException
      (прервать не удалось — повтор через тот же срок)
   → таймер снят → токен возвращён → ConnectTimedOut(stats) → ConnectTimeoutException → PoolConnectTimeoutException
 успешный коннект снимает таймер раньше, чем корутина снова уступит планировщику;

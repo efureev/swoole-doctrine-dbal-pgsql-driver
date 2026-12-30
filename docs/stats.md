@@ -8,7 +8,7 @@ snapshot comes from `PoolRegistry::stats()` and `Pool::stats()`.
 
 | Field | Meaning | Healthy |
 |---|---|---|
-| `label` | `user@host:port/dbname`, with `?application_name=…` when one is set. Pools that differ only in TLS parameters or `driverOptions` share a label: each one's key and the snapshot's `label` also get `#` and the start of its hash, and the key changes when the second one appears or goes away. For a stable key give them different `application_name` values | |
+| `label` | `user@host:port/dbname`, with `?application_name=…` when one is set. Pools that differ only in `hostaddr`, TLS parameters or `driverOptions` share a label: each one's key and the snapshot's `label` also get `#` and the start of its hash, and the key changes when the second one appears or goes away. For a stable key give them different `application_name` values | |
 | `size` | the limit | |
 | `idle` | idle in the pool | |
 | `inUse` | held by coroutines, including the `SELECT 1` check before handing out and the reset on release | ≈ number of in-flight requests |

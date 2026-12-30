@@ -66,7 +66,7 @@ final class Driver extends AbstractPostgreSQLDriver
 
         $key = PoolKey::fromParams($params);
         $config = PoolConfig::fromDbalParams($params);
-        $factory = new DbalConnectionFactory($this->inner, $params, $this->registry->clock());
+        $factory = $this->factory($params, $config);
 
         return new VirtualConnection(
             $key,
@@ -87,17 +87,30 @@ final class Driver extends AbstractPostgreSQLDriver
         #[SensitiveParameter]
         array $params,
     ): Pool {
-        return $this->registry->poolFor(
-            PoolKey::fromParams($params),
-            PoolConfig::fromDbalParams($params),
-            new DbalConnectionFactory($this->inner, $params, $this->registry->clock()),
-        );
+        $config = PoolConfig::fromDbalParams($params);
+
+        return $this->registry->poolFor(PoolKey::fromParams($params), $config, $this->factory($params, $config));
     }
 
     #[Override]
     public function getExceptionConverter(): ExceptionConverter
     {
         return new PoolExceptionConverter($this->inner->getExceptionConverter(), $this->classifier);
+    }
+
+    /** @param array<string, mixed> $params */
+    private function factory(
+        #[SensitiveParameter]
+        array $params,
+        PoolConfig $config,
+    ): DbalConnectionFactory {
+        return new DbalConnectionFactory(
+            $this->inner,
+            $params,
+            $this->registry->clock(),
+            $this->registry->hosts(),
+            $config->connectTimeout,
+        );
     }
 
     /** @param array<string, mixed> $params */

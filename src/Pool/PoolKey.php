@@ -22,6 +22,7 @@ final readonly class PoolKey
     /** @var list<string> */
     private const array CONNECTION_PARAMS = [
         'host',
+        'hostaddr',
         'port',
         'dbname',
         'user',

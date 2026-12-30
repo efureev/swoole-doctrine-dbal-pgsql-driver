@@ -12,7 +12,10 @@ use SwooleDoctrinePool\Config\PoolConfig;
 use SwooleDoctrinePool\Exception\InvalidConfigurationException;
 use SwooleDoctrinePool\Exception\UnsupportedRuntimeException;
 
+use function getenv;
+use function implode;
 use function is_array;
+use function is_string;
 
 /**
  * Открывает соединения через штатный DBAL-драйвер pdo_pgsql: DSN, ATTR_DISABLE_PREPARES, SET NAMES
@@ -30,6 +33,8 @@ final class DbalConnectionFactory implements ConnectionFactory
         #[SensitiveParameter]
         array $params,
         private readonly Clock $clock,
+        private readonly ?HostResolver $hosts = null,
+        private readonly float $connectTimeout = PoolConfig::DEFAULT_CONNECT_TIMEOUT,
     ) {
         if (!empty($params['persistent'])) {
             throw InvalidConfigurationException::persistentNotAllowed();
@@ -48,7 +53,7 @@ final class DbalConnectionFactory implements ConnectionFactory
     public function open(int $id): PhysicalConnection
     {
         $startedAt = $this->clock->now();
-        $connection = $this->inner->connect($this->params);
+        $connection = $this->inner->connect($this->resolvedParams());
         $native = $connection->getNativeConnection();
 
         if (!$native instanceof PDO) {
@@ -62,5 +67,29 @@ final class DbalConnectionFactory implements ConnectionFactory
             (string)$native->getAttribute(PDO::ATTR_SERVER_VERSION),
             $startedAt,
         );
+    }
+
+    /**
+     * Имя остаётся в host, адреса идут рядом: по имени libpq проверяет сертификат (sslmode=verify-full), а внутренний
+     * драйвер, не знающий hostaddr, подключится по имени, как обычно.
+     *
+     * @return array<string, mixed>
+     */
+    private function resolvedParams(): array
+    {
+        $host = $this->params['host'] ?? null;
+
+        if ($this->hosts === null || !is_string($host) || !empty($this->params['hostaddr'])) {
+            return $this->params;
+        }
+
+        // Адрес из окружения libpq берёт сама, hostaddr в DSN его перекрыл бы.
+        if ((string)getenv('PGHOSTADDR', true) !== '') {
+            return $this->params;
+        }
+
+        $addresses = $this->hosts->resolve($host, $this->connectTimeout);
+
+        return $addresses === [] ? $this->params : ['hostaddr' => implode(',', $addresses)] + $this->params;
     }
 }

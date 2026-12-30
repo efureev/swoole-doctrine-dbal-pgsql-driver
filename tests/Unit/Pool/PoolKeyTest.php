@@ -41,6 +41,7 @@ final class PoolKeyTest extends TestCase
         self::assertNotSame($base, PoolKey::fromParams(['password' => 'other'] + self::PARAMS)->hash);
         self::assertNotSame($base, PoolKey::fromParams(['dbname' => 'other'] + self::PARAMS)->hash);
         self::assertNotSame($base, PoolKey::fromParams(['host' => 'replica'] + self::PARAMS)->hash);
+        self::assertNotSame($base, PoolKey::fromParams(['hostaddr' => '10.0.0.1'] + self::PARAMS)->hash);
     }
 
     public function testPdoAttributesAreParTOfTheIdentity(): void

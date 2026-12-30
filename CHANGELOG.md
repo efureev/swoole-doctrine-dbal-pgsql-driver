@@ -2,6 +2,38 @@
 
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — [SemVer](https://semver.org/lang/ru/).
 
+## Unreleased
+
+### Fixed
+
+- Молчащий DNS не останавливает воркер. Имя сервера разбирала libpq блокирующим `getaddrinfo()`: хук pdo_pgsql его
+  не видит, поэтому пока DNS молчал, стояли все корутины воркера, а `connect_timeout` не срабатывал — его таймер
+  стоял вместе с ними. Теперь имя разбирает `Pool\HostResolver` через `Swoole\Coroutine\System::getaddrinfo()`, и
+  разбор входит в `connect_timeout`: по истечении — тот же `PoolConnectTimeoutException`, событие `ConnectTimedOut` и
+  счётчик `connect_timeouts_total`, а в тексте назван DNS.
+  Последний адрес имени реестр помнит: если DNS не ответил за половину `connect_timeout`, подключение идёт по нему.
+  Имя остаётся в `host`, адреса передаются в `hostaddr`, поэтому `sslmode=verify-full` проверяет сертификат по имени.
+
+  Имя по-прежнему разбирает libpq, и молчащий DNS тогда останавливает воркер, как в 4.0:
+  - если у имени есть адреса и IPv4, и IPv6 или про одно из семейств DNS ещё не ответил: какие адреса выбрала бы
+    libpq, в этом случае не узнать, а догадка увела бы подключение на другой сервер. В libpq такое имя уходит, только
+    когда DNS ответил хотя бы про одно семейство;
+  - в списке хостов (`host=a,b`), вне корутины и при заданной переменной окружения `PGHOSTADDR`;
+  - если внутренний драйвер не передаёт `hostaddr`.
+
+### Added
+
+- `ResolvingCoroutineApi` — `CoroutineApi` с `resolveHost()`. Своя реализация `CoroutineApi` без него работает как
+  раньше: имя разбирает libpq.
+- Параметр соединения `hostaddr` доходит до libpq и входит в ключ пула; заданный приложением адрес не заменяется.
+
+### Changed
+
+- Имя без адреса в DNS даёт `HostNotResolvedException` (SQLSTATE 08006, на уровне DBAL — `ConnectionLost`) вместо
+  ошибки libpq `could not translate host name` с тем же SQLSTATE.
+- Разбор имени занимает потоки Swoole (async-io), как файловый ввод-вывод под хуком: в живом event loop вне корутины
+  `Swoole\Process` после этого не создать.
+
 ## 4.0.0 — 2026-12-08
 
 Мажорная версия из-за двух изменений поведения по умолчанию — срока подключения и меток пулов; платформа, API и
