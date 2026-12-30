@@ -415,6 +415,7 @@ final class PoolRegistry
         // Без close(): ROLLBACK и DISCARD ALL ушли бы в сессию родителя. Освобождённые PDO её всё равно завершат
         // (libpq шлёт Terminate) — отсюда warning.
         $this->pools = [];
+        $this->hosts->reset();
         $this->pid = $pid;
         // Предупреждения родителя ушли в его лог, а хуки у воркера свои.
         $this->hookWarned = false;

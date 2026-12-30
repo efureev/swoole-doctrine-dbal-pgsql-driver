@@ -11,7 +11,7 @@ use function sprintf;
 
 /**
  * SQLSTATE 08001 (unable to establish connection): DBAL-конвертер пакета превращает его в ConnectionException.
- * Исходная ошибка прерванного ввода-вывода — в getPrevious(): у pdo_pgsql она без текста, «SQLSTATE[08006] [7]».
+ * Исходная ошибка прерванного ввода-вывода — в getPrevious(): у pdo_pgsql это «SQLSTATE[08006] [7] Operation canceled».
  */
 final class ConnectTimeoutException extends AbstractException implements Exception
 {

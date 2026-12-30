@@ -36,4 +36,31 @@ final class SwooleCoroutineApiTest extends TestCase
     {
         self::assertSame($expected, SwooleCoroutineApi::milliseconds($seconds));
     }
+
+    /** @return iterable<string, array{list<string>, bool}> */
+    public static function interfaceAddresses(): iterable
+    {
+        yield 'только IPv4' => [['127.0.0.1', '192.168.1.2'], false];
+        yield 'loopback IPv6 есть всегда' => [['127.0.0.1', '::1', '192.168.1.2'], false];
+        yield 'link-local до сервера не доведёт' => [['192.168.1.2', 'fe80::1ff:fe23:4567:890a'], false];
+        yield 'глобальный' => [['192.168.1.2', '2001:db8::1'], true];
+        yield 'частный' => [['fd00::1'], true];
+    }
+
+    /** @param list<string> $addresses */
+    #[DataProvider('interfaceAddresses')]
+    public function testOnlyARoutableAddressMeansThatTheWorkerHasIpv6(array $addresses, bool $expected): void
+    {
+        // Первая запись — как в настоящем ответе: AF_PACKET, без адреса.
+        $unicast = [['flags' => 69699, 'family' => 17]];
+
+        foreach ($addresses as $address) {
+            $unicast[] = ['flags' => 69699, 'address' => $address];
+        }
+
+        self::assertSame($expected, SwooleCoroutineApi::hasIpv6Address([
+            'none' => ['up' => false],
+            'eth0' => ['unicast' => $unicast, 'up' => true],
+        ]));
+    }
 }

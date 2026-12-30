@@ -10,7 +10,9 @@ use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\Driver\Statement;
 use Override;
 use PDOException;
+use Swoole\Coroutine\CanceledException;
 use SwooleDoctrinePool\Coroutine\CoroutineApi;
+use SwooleDoctrinePool\Exception\CancelledException;
 use SwooleDoctrinePool\Lease\Lease;
 use SwooleDoctrinePool\Pool\LostConnectionClassifier;
 
@@ -36,6 +38,11 @@ final class LeaseAwareStatement extends AbstractStatementMiddleware
 
         try {
             $result = parent::execute();
+        } catch (CanceledException $e) {
+            // Coroutine::cancel($cid, true): запрос на соединении ещё выполняется.
+            $this->lease->markBroken();
+
+            throw CancelledException::during($e);
         } catch (DriverException | PDOException $e) {
             if ($this->classifier->isLost($e)) {
                 $this->lease->markBroken();

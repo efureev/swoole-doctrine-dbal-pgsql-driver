@@ -92,10 +92,10 @@ final class Configuration implements ConfigurationInterface
                     ->end()
                     ->floatNode('connect_timeout')
                         ->info(
-                            'Секунды на установку физического соединения (TCP, TLS, аутентификация); по истечении '
-                            . 'ожидание прерывается, слот возвращается в пул — ConnectionException. Действует в '
-                            . 'корутинах и только на подключение: ответ на запрос под хуком pdo_pgsql не прервать. '
-                            . 'PDO::ATTR_TIMEOUT под хуком не работает.'
+                            'Секунды на установку физического соединения (разбор имени, TCP, TLS, аутентификация, '
+                            . 'SET NAMES); по истечении ожидание прерывается, слот возвращается в пул — '
+                            . 'ConnectionException. Действует в корутинах и только на подключение. Вне корутины срок '
+                            . 'задаёт PDO::ATTR_TIMEOUT.'
                         )
                         ->min(PoolConfig::MIN_CONNECT_TIMEOUT)
                         ->defaultValue(PoolConfig::DEFAULT_CONNECT_TIMEOUT)

@@ -4,7 +4,7 @@
 #
 #   tests/Integration/run.sh                         # вся матрица, весь набор
 #   tests/Integration/run.sh --filter Concurrency    # любые аргументы phpunit
-#   SWOOLE_IMAGES="phpswoole/swoole:6.2.3-php8.5" tests/Integration/run.sh
+#   SWOOLE_IMAGES="phpswoole/swoole:6.3.3-php8.5" tests/Integration/run.sh
 #
 set -uo pipefail
 
@@ -12,7 +12,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # ZTS — рабочая сборка Swoole в проде (SWOOLE_THREAD); NTS доступен через SWOOLE_IMAGES.
 DEFAULT_IMAGES=(
-  "phpswoole/swoole:6.2.3-php8.5-zts"
+  "phpswoole/swoole:6.3.3-php8.5-zts"
 )
 
 if [[ -n "${SWOOLE_IMAGES:-}" ]]; then

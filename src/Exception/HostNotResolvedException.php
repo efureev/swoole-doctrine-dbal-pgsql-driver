@@ -16,6 +16,9 @@ final class HostNotResolvedException extends AbstractException implements Except
 {
     private const string CONNECTION_FAILURE = '08006';
 
+    /** Ожидание прервано: срок вышел или отменило приложение */
+    public private(set) bool $isInterrupted = false;
+
     public static function noAddress(string $host): self
     {
         return new self(
@@ -34,9 +37,12 @@ final class HostNotResolvedException extends AbstractException implements Except
 
     public static function interrupted(string $host): self
     {
-        return new self(
+        $interrupted = new self(
             sprintf('Подключение прервано, пока DNS разбирал имя сервера «%s».', $host),
             self::CONNECTION_FAILURE,
         );
+        $interrupted->isInterrupted = true;
+
+        return $interrupted;
     }
 }

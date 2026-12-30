@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace SwooleDoctrinePool\Tests\Integration;
 
+use Closure;
+use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Exception\ConnectionException;
 use Doctrine\DBAL\Exception\ConnectionLost;
@@ -17,6 +19,7 @@ use SwooleDoctrinePool\DBAL\CoroutineSafeConnection;
 use SwooleDoctrinePool\Driver\Driver;
 use SwooleDoctrinePool\Event\ConnectionClosed;
 use SwooleDoctrinePool\Event\ConnectTimedOut;
+use SwooleDoctrinePool\Exception\CancelledException;
 use SwooleDoctrinePool\Exception\ConnectTimeoutException;
 use SwooleDoctrinePool\Exception\PoolExhaustedException;
 use SwooleDoctrinePool\Pool\ChannelSlots;
@@ -24,6 +27,7 @@ use SwooleDoctrinePool\Pool\CloseReason;
 use SwooleDoctrinePool\Pool\PoolRegistry;
 use SwooleDoctrinePool\Pool\SlotResult;
 use SwooleDoctrinePool\Tests\Integration\Support\CoroutineTestCase;
+use SwooleDoctrinePool\Tests\Integration\Support\ScriptedDnsApi;
 use SwooleDoctrinePool\Tests\Unit\Fake\RecordingDispatcher;
 
 use function fclose;
@@ -247,7 +251,7 @@ final class ResilienceTest extends CoroutineTestCase
         });
     }
 
-    /** С несколькими адресами хоста libpq копит в тексте ошибки прошлые попытки — прерванная всё равно таймаут. */
+    /** Срок общий на все хосты: отказ первого не мешает считать прерванное ожидание второго таймаутом. */
     public function testAConnectInterruptedAfterAnotherHostRefusedIsStillAConnectTimeout(): void
     {
         $silent = stream_socket_server('tcp://127.0.0.1:0') ?: self::fail('Не удалось открыть порт');
@@ -269,9 +273,9 @@ final class ResilienceTest extends CoroutineTestCase
                     self::assertNotInstanceOf(ConnectionLost::class, $e);
                     self::assertInstanceOf(ConnectTimeoutException::class, $e->getPrevious());
                     self::assertStringContainsString(
-                        'Connection refused',
+                        'Operation canceled',
                         $e->getPrevious()->getPrevious()?->getMessage() ?? '',
-                        'Исходная ошибка libpq сохраняется в цепочке',
+                        'Исходная ошибка драйвера сохраняется в цепочке',
                     );
                 }
             });
@@ -280,39 +284,154 @@ final class ResilienceTest extends CoroutineTestCase
         }
     }
 
-    /**
-     * SET NAMES (charset) — уже запрос: cancel() возвращает true, но драйвер Swoole снова встаёт в ожидание.
-     * Ошибка, пришедшая после такого cancel(), остаётся своей, а не превращается в таймаут подключения.
-     */
-    public function testAStalledSetNamesIsNotCutAndItsErrorIsNotReportedAsAConnectTimeout(): void
+    /** SET NAMES (charset) — часть подключения: зависший на нём сервер держит слот не дольше connect_timeout. */
+    public function testAStalledSetNamesIsCutByTheConnectTimeout(): void
     {
         $dispatcher = new RecordingDispatcher();
 
-        $this->runInCoroutine(function (PoolRegistry $registry): void {
-            $port = self::postgresFailingTheFirstQueryAfter(0.8, 'query_wait_timeout');
-            $connection = new CoroutineSafeConnection(
-                ['host' => '127.0.0.1', 'port' => $port, 'charset' => 'UTF8']
-                    + self::db()->params(['size' => 1, 'connect_timeout' => 0.2]),
-                new Driver(registry: $registry),
-            );
-            $failure = null;
-            $startedAt = hrtime(true);
+        $this->runInCoroutine(static function (PoolRegistry $registry): void {
+            [$failure, $waited] = self::failureOnSetNames($registry, answerAfter: 0.8, connectTimeout: 0.2);
 
-            try {
-                $connection->fetchOne('SELECT 1');
-            } catch (DbalException $e) {
-                $failure = $e;
-            }
+            self::assertInstanceOf(ConnectTimeoutException::class, $failure->getPrevious());
+            self::assertGreaterThan(0.15, $waited);
+            self::assertLessThan(0.5, $waited);
+            self::assertSame(0, self::pool($registry)->stats()->open(), 'Прерванный коннект не оставил соединений');
+        }, $dispatcher);
 
-            $waited = ((float)hrtime(true) - (float)$startedAt) / 1e9;
+        self::assertCount(1, $dispatcher->of(ConnectTimedOut::class));
+    }
 
-            self::assertNotNull($failure, 'Ожидалась ошибка сервера на SET NAMES');
+    public function testAnErrorOnSetNamesWithinTheDeadlineIsNotReportedAsAConnectTimeout(): void
+    {
+        $dispatcher = new RecordingDispatcher();
+
+        $this->runInCoroutine(static function (PoolRegistry $registry): void {
+            [$failure] = self::failureOnSetNames($registry, answerAfter: 0.05, connectTimeout: 1.0);
+
             self::assertNotInstanceOf(ConnectTimeoutException::class, $failure->getPrevious());
             self::assertStringContainsString('query_wait_timeout', $failure->getMessage());
-            self::assertGreaterThan(0.7, $waited, 'Ответ на SET NAMES срок подключения не прерывает');
         }, $dispatcher);
 
         self::assertSame([], $dispatcher->of(ConnectTimedOut::class));
+    }
+
+    /** Swoole прерывает и сам запрос. Недочитанный ответ остался в сокете: такое соединение в пул не возвращается. */
+    public function testAConnectionWhoseQueryWasCancelledIsNeverReused(): void
+    {
+        $dispatcher = new RecordingDispatcher();
+
+        $this->runInCoroutine(static function (PoolRegistry $registry): void {
+            $connection = self::connection($registry, ['size' => 1]);
+            $pid = self::backendPid($connection);
+            $cid = Coroutine::getCid();
+            Coroutine::create(static function () use ($cid): void {
+                Coroutine::sleep(0.1);
+                Coroutine::cancel($cid);
+            });
+            $startedAt = microtime(true);
+
+            try {
+                $connection->fetchOne('SELECT pg_sleep(2)');
+                self::fail('Прерванный запрос должен упасть');
+            } catch (ConnectionLost) {
+            }
+
+            self::assertLessThan(0.5, microtime(true) - $startedAt);
+            self::assertNotSame($pid, self::backendPid($connection), 'Следующий запрос — на новом бэкенде');
+        }, $dispatcher);
+
+        self::assertSame(CloseReason::Broken, $dispatcher->of(ConnectionClosed::class)[0]->reason);
+    }
+
+    /** Повтор по ConnectionLost — обычный рецепт, но отменённое приложением повторять нельзя: это нужно различать. */
+    #[DataProvider('interruptedQueries')]
+    public function testACancelledQueryIsDistinguishableFromALostConnection(Closure $query, bool $throw): void
+    {
+        $dispatcher = new RecordingDispatcher();
+
+        $this->runInCoroutine(static function (PoolRegistry $registry) use ($query, $throw): void {
+            $connection = self::connection($registry, ['size' => 1]);
+            $connection->fetchOne('SELECT 1');
+            $cid = Coroutine::getCid();
+            Coroutine::create(static function () use ($cid, $throw): void {
+                Coroutine::sleep(0.1);
+                Coroutine::cancel($cid, $throw);
+            });
+
+            try {
+                $query($connection);
+                self::fail('Прерванный запрос должен упасть');
+            } catch (ConnectionLost $e) {
+                self::assertInstanceOf(CancelledException::class, $e->getPrevious());
+            }
+
+            self::assertFalse($connection->isTransactionActive());
+            self::assertSame(1, (int)$connection->fetchOne('SELECT 1'), 'Следующий запрос — на новом соединении');
+        }, $dispatcher);
+
+        self::assertSame(CloseReason::Broken, $dispatcher->of(ConnectionClosed::class)[0]->reason);
+    }
+
+    /**
+     * Отменить могут и до запроса, пока пул получает соединение: приложению незачем различать, на каком это этапе.
+     */
+    public function testCancellationWithAnExceptionLooksTheSameWhileWaitingForAConnection(): void
+    {
+        $dns = new ScriptedDnsApi();
+        $dns->answers(v4: [0.5, null], v6: [0.5, null]);
+
+        $this->runInCoroutine(static function (PoolRegistry $registry): void {
+            $params = ['host' => 'db.invalid'] + self::db()->params(['size' => 1, 'connect_timeout' => 2.0]);
+            $connection = new CoroutineSafeConnection($params, new Driver(registry: $registry));
+            self::assertCancelled($connection, 'Ждали DNS');
+        }, api: $dns);
+
+        $this->runInCoroutine(static function (PoolRegistry $registry): void {
+            $connection = self::connection($registry, ['size' => 1, 'acquire_timeout' => 2.0]);
+            Coroutine::create(static function () use ($connection): void {
+                $connection->fetchOne('SELECT 1');
+                Coroutine::sleep(0.3);
+            });
+            Coroutine::sleep(0.05);
+            self::assertCancelled($connection, 'Ждали слот');
+            self::assertSame(1, (int)$connection->fetchOne('SELECT 1'), 'Слот не потерян');
+        });
+    }
+
+    private static function assertCancelled(Connection $connection, string $message): void
+    {
+        $cid = Coroutine::getCid();
+        Coroutine::create(static function () use ($cid): void {
+            Coroutine::sleep(0.05);
+            Coroutine::cancel($cid, true);
+        });
+
+        try {
+            $connection->fetchOne('SELECT 1');
+            self::fail($message);
+        } catch (ConnectionLost $e) {
+            self::assertInstanceOf(CancelledException::class, $e->getPrevious(), $message);
+        }
+    }
+
+    /** @return iterable<string, array{Closure(Connection): mixed, bool}> */
+    public static function interruptedQueries(): iterable
+    {
+        $queries = [
+            'запрос' => static fn(Connection $c): mixed => $c->fetchOne('SELECT pg_sleep(1)'),
+            'запрос с параметрами' => static fn(Connection $c): mixed => $c->fetchOne('SELECT pg_sleep(?::float)', [1]),
+            'транзакция' => static fn(Connection $c): mixed => $c->transactional(
+                static fn(): mixed => $c->fetchOne('SELECT pg_sleep(1)'),
+            ),
+            'вложенная транзакция' => static fn(Connection $c): mixed => $c->transactional(
+                static fn(): mixed => $c->transactional(static fn(): mixed => $c->fetchOne('SELECT pg_sleep(1)')),
+            ),
+        ];
+
+        foreach ($queries as $name => $query) {
+            yield $name . ', cancel()' => [$query, false];
+            yield $name . ', cancel() с исключением' => [$query, true];
+        }
     }
 
     public function testAWaiterIsWokenAsSoonAsAConnectionIsReleased(): void
@@ -464,6 +583,26 @@ final class ResilienceTest extends CoroutineTestCase
 
         self::assertSame(0, $registry->count(), 'Вне корутины пул не создаётся');
         $connection->close();
+    }
+
+    /** @return array{DbalException, float} ошибка подключения и сколько её ждали */
+    private static function failureOnSetNames(PoolRegistry $registry, float $answerAfter, float $connectTimeout): array
+    {
+        $port = self::postgresFailingTheFirstQueryAfter($answerAfter, 'query_wait_timeout');
+        $connection = new CoroutineSafeConnection(
+            ['host' => '127.0.0.1', 'port' => $port, 'charset' => 'UTF8']
+                + self::db()->params(['size' => 1, 'connect_timeout' => $connectTimeout]),
+            new Driver(registry: $registry),
+        );
+        $startedAt = microtime(true);
+
+        try {
+            $connection->fetchOne('SELECT 1');
+        } catch (DbalException $e) {
+            return [$e, microtime(true) - $startedAt];
+        }
+
+        self::fail('SET NAMES обязан закончиться ошибкой');
     }
 
     /** Postgres без пароля: пускает сразу, на первый запрос отвечает ошибкой спустя $delay секунд. Только в корутине. */

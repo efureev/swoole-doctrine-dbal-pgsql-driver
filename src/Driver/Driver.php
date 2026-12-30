@@ -110,6 +110,7 @@ final class Driver extends AbstractPostgreSQLDriver
             $this->registry->clock(),
             $this->registry->hosts(),
             $config->connectTimeout,
+            $this->registry->api(),
         );
     }
 

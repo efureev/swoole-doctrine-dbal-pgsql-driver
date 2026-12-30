@@ -268,7 +268,7 @@ final class PoolTest extends TestCase
         }
     }
 
-    /** Отмена дошла, а корутина уже в SET NAMES: ожидание ответа Swoole возобновляет, повторять отмену незачем. */
+    /** Отмена дошла, а драйвер снова встал в ожидание (так делал Swoole 6.2.3): повторять отмену незачем. */
     public function testADeadlineThatCancelledStopsFiring(): void
     {
         $pool = $this->pool(['connect_timeout' => 0.5]);
@@ -280,7 +280,7 @@ final class PoolTest extends TestCase
 
         $pool->acquire();
 
-        self::assertSame([1], $this->api->cancelled, 'Таймер срока прерывал бы SET NAMES каждые connect_timeout');
+        self::assertSame([1], $this->api->cancelled, 'Таймер срока прерывал бы ожидание каждые connect_timeout');
         self::assertSame([], $this->api->timers);
     }
 
@@ -443,7 +443,7 @@ final class PoolTest extends TestCase
         self::assertSame(0, $pool->stats()->connectTimeoutsTotal);
     }
 
-    /** cancel() успешен впустую, когда ждут ответа на SET NAMES: драйвер Swoole снова встаёт в ожидание. */
+    /** cancel() успешен впустую: сторонний драйвер снова встаёт в ожидание, и ошибка сервера приходит позже. */
     public function testACancelThatInterruptedNothingDoesNotTurnALaterFailureIntoATimeout(): void
     {
         $pool = $this->pool();
@@ -830,6 +830,30 @@ final class PoolTest extends TestCase
         }
 
         self::assertSame(1, $pool->stats()->createdTotal, 'После начала close() новое соединение не открывается');
+    }
+
+    /** Замени пул соединение молча, отменённый приложением запрос всё равно выполнился бы. */
+    public function testACancelledValidationEndsTheAcquire(): void
+    {
+        $pool = $this->pool(['size' => 1, 'validate_idle_after' => 0]);
+        $first = $pool->acquire();
+        $pool->release($first, broken: false);
+        $cancelled = new PDOException('SQLSTATE[08006] [7] Operation canceled');
+        $cancelled->errorInfo = ['08006', 7, 'Operation canceled'];
+        $this->factory->lastPdo()->failOn['query'] = $cancelled;
+
+        try {
+            $pool->acquire();
+            self::fail('Отмена должна дойти до вызывающего');
+        } catch (PdoDriverException $e) {
+            self::assertStringContainsString('Operation canceled', $e->getMessage());
+        }
+
+        self::assertTrue($first->isClosed(), 'Соединение с прерванным запросом непригодно');
+        self::assertSame(1, $pool->stats()->createdTotal);
+        self::assertSame(1, $pool->stats()->validationFailuresTotal);
+        $this->assertInvariant($pool);
+        self::assertNotSame($first, $pool->acquire(), 'Слот вернулся: size 1 снова выдаёт соединение');
     }
 
     public function testAnUnexpectedErrorDuringValidationReturnsTheSlotAndClosesTheConnection(): void
@@ -1601,7 +1625,7 @@ final class PoolTest extends TestCase
         };
     }
 
-    /** Так хук pdo_pgsql отдаёт прерванное cancel() ожидание подключения: 08006 без текста. */
+    /** Так хук pdo_pgsql отдаёт прерванное cancel() ожидание. */
     private static function interruptedWait(): PdoDriverException
     {
         return PdoDriverException::new(self::interruptedWaitPdo());
@@ -1609,8 +1633,8 @@ final class PoolTest extends TestCase
 
     private static function interruptedWaitPdo(): PDOException
     {
-        $e = new PDOException('SQLSTATE[08006] [7] ');
-        $e->errorInfo = ['08006', 7, ''];
+        $e = new PDOException('SQLSTATE[08006] [7] Operation canceled');
+        $e->errorInfo = ['08006', 7, 'Operation canceled'];
 
         return $e;
     }

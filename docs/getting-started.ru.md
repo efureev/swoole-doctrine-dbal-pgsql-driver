@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | PHP | ≥ 8.5 (ZTS — рабочая сборка под Swoole) |
-| ext-swoole | ≥ 6.2, собранный с `--enable-swoole-pgsql`; `SWOOLE_HOOK_PDO_PGSQL` в `hook_flags` (входит в `SWOOLE_HOOK_ALL`) |
+| ext-swoole | ≥ 6.3.3, собранный с `--enable-swoole-pgsql`; `SWOOLE_HOOK_PDO_PGSQL` в `hook_flags` (входит в `SWOOLE_HOOK_ALL`) |
 | PDO-драйвер `pgsql` | корутинный из Swoole (`php --ri swoole` → `coroutine_pgsql => enabled`). Штатный `ext-pdo_pgsql` может оставаться, но должен грузиться раньше swoole (приоритет ini), чтобы Swoole перерегистрировал драйвер |
 | doctrine/dbal | ^4.4 |
 | Symfony (опционально) | ^8.1 + doctrine/doctrine-bundle ^3 |
@@ -18,7 +18,7 @@
 php -r 'var_dump(swoole_version(), defined("SWOOLE_HOOK_PDO_PGSQL"), in_array("pgsql", PDO::getAvailableDrivers()));'
 ```
 
-Все три значения — `6.2.x`, `true`, `true`. Официальные `phpswoole/swoole:6.2.x-php8.5[-zts]` подходят.
+Все три значения — `6.3.3`, `true`, `true`. Официальные `phpswoole/swoole:6.3.3-php8.5[-zts|-alpine]` подходят.
 
 ## Установка
 

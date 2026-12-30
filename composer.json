@@ -22,7 +22,7 @@
     "require": {
         "php": ">=8.5",
         "ext-pdo": "*",
-        "ext-swoole": ">=6.2",
+        "ext-swoole": ">=6.3.3",
         "doctrine/dbal": "^4.4",
         "psr/event-dispatcher": "^1.0",
         "psr/log": "^3.0"
@@ -33,7 +33,7 @@
         "phpunit/phpunit": "^13.0",
         "psalm/plugin-symfony": "^5.3",
         "squizlabs/php_codesniffer": "^4.0",
-        "swoole/ide-helper": "^6.2",
+        "swoole/ide-helper": "^6.3.3",
         "symfony/config": "^8.1",
         "symfony/console": "^8.1",
         "symfony/dependency-injection": "^8.1",

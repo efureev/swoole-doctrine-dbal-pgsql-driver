@@ -12,6 +12,8 @@ use SwooleDoctrinePool\Coroutine\CancellableCoroutineApi;
 use SwooleDoctrinePool\Coroutine\ResolvingCoroutineApi;
 use SwooleDoctrinePool\Coroutine\SwooleCoroutineApi;
 
+use function array_keys;
+
 use const STREAM_PF_INET;
 use const STREAM_PF_INET6;
 
@@ -21,6 +23,12 @@ final class ScriptedDnsApi implements CancellableCoroutineApi, ResolvingCoroutin
     /** @var array<int, array{float, list<string>|null}> семейство => задержка ответа и ответ */
     private array $answers = [];
     private int $asked = 0;
+    /** Есть ли у воркера IPv6: по умолчанию есть, чтобы тесты не зависели от сети контейнера. */
+    public bool $ipv6 = true;
+    /** @var array<int, true> корутины, которые сейчас ждут ответа DNS */
+    private array $asking = [];
+    /** @var array<string, true> */
+    private array $names = [];
     private readonly SwooleCoroutineApi $api;
 
     public function __construct()
@@ -47,17 +55,43 @@ final class ScriptedDnsApi implements CancellableCoroutineApi, ResolvingCoroutin
         return $asked;
     }
 
+    /** @return list<string> имена, про которые спрашивали DNS */
+    public function askedNames(): array
+    {
+        return array_keys($this->names);
+    }
+
     #[Override]
     public function resolveHost(string $host, int $family): ?array
     {
         $this->asked++;
+        $this->names[$host] = true;
         [$delay, $addresses] = $this->answers[$family] ?? [0.0, null];
 
         if ($delay > 0.0) {
-            Coroutine::sleep($delay);
+            $cid = Coroutine::getCid();
+            $this->asking[$cid] = true;
+
+            try {
+                Coroutine::sleep($delay);
+            } finally {
+                unset($this->asking[$cid]);
+            }
         }
 
         return $addresses;
+    }
+
+    /** @return list<int> корутины, которые сейчас ждут ответа DNS */
+    public function asking(): array
+    {
+        return array_keys($this->asking);
+    }
+
+    #[Override]
+    public function hasIpv6(): bool
+    {
+        return $this->ipv6;
     }
 
     #[Override]

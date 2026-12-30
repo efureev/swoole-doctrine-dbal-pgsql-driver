@@ -67,7 +67,7 @@ final readonly class PoolConfig
      * @param ?float $idleTimeout       null — никогда не закрывать по простою
      * @param ?float $validateIdleAfter   null — никогда не проверять; 0.0 — проверять всегда
      * @param float  $maintenanceInterval 0 — без таймера: простаивающие закрываются лениво при возврате соединений
-     * @param float  $connectTimeout      действует только в корутине: вне её прервать подключение нечем
+     * @param float  $connectTimeout      действует только в корутине; вне её — PDO::ATTR_TIMEOUT
      */
     public function __construct(
         public int $size = self::DEFAULT_SIZE,

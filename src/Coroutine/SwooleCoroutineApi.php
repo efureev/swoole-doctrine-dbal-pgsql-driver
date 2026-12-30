@@ -12,15 +12,22 @@ use Swoole\Coroutine\System;
 use Swoole\Runtime;
 use Swoole\Timer;
 use SwooleDoctrinePool\Exception\UnsupportedRuntimeException;
+use Throwable;
 
 use function array_values;
 use function defined;
 use function extension_loaded;
 use function in_array;
+use function is_array;
+use function is_string;
+use function net_get_interfaces;
+use function preg_match;
 use function round;
+use function str_contains;
 use function swoole_last_error;
 use function usleep;
 
+use const PHP_OS_FAMILY;
 use const STREAM_SOCK_STREAM;
 
 final class SwooleCoroutineApi implements CancellableCoroutineApi, ResolvingCoroutineApi
@@ -28,7 +35,9 @@ final class SwooleCoroutineApi implements CancellableCoroutineApi, ResolvingCoro
     private const int MAX_TIMER_MS = 1_000_000_000_000_000_000;
 
     /** EAI_NONAME, EAI_NODATA, EAI_ADDRFAMILY: DNS ответил, что адреса нет. */
-    private const array NO_ADDRESS = [-2, -5, -9];
+    private const array NO_ADDRESS_LINUX = [-2, -5, -9];
+    /** Они же в macOS и FreeBSD. */
+    private const array NO_ADDRESS_BSD = [8, 7, 1];
 
     public static function create(): CoroutineApi
     {
@@ -116,7 +125,48 @@ final class SwooleCoroutineApi implements CancellableCoroutineApi, ResolvingCoro
             return array_values($addresses);
         }
 
-        return in_array(swoole_last_error(), self::NO_ADDRESS, true) ? [] : null;
+        $noAddress = PHP_OS_FAMILY === 'Linux' ? self::NO_ADDRESS_LINUX : self::NO_ADDRESS_BSD;
+
+        return in_array(swoole_last_error(), $noAddress, true) ? [] : null;
+    }
+
+    #[Override]
+    public function hasIpv6(): bool
+    {
+        // seccomp может не дать списка, а предупреждение об этом обработчик ошибок вправе превратить в исключение.
+        try {
+            $interfaces = @net_get_interfaces();
+        } catch (Throwable) {
+            $interfaces = false;
+        }
+
+        return $interfaces === false || self::hasIpv6Address($interfaces);
+    }
+
+    /**
+     * @internal
+     *
+     * @param array<array-key, mixed> $interfaces результат net_get_interfaces()
+     */
+    public static function hasIpv6Address(array $interfaces): bool
+    {
+        foreach ($interfaces as $interface) {
+            $unicast = is_array($interface) ? $interface['unicast'] ?? [] : [];
+
+            foreach (is_array($unicast) ? $unicast : [] as $entry) {
+                $address = is_array($entry) ? $entry['address'] ?? '' : '';
+
+                if (
+                    is_string($address)
+                    && str_contains($address, ':')
+                    && preg_match('/^(::1$|fe[89ab])/i', $address) !== 1
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**

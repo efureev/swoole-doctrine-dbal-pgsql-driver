@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SwooleDoctrinePool\Driver;
 
+use Closure;
 use Doctrine\DBAL\Driver\AbstractPostgreSQLDriver;
 use Doctrine\DBAL\Driver\PDO\Connection;
 use Doctrine\DBAL\Driver\PDO\Exception;
@@ -12,9 +13,13 @@ use PDO;
 use PDOException;
 use Pdo\Pgsql;
 use SensitiveParameter;
+use SwooleDoctrinePool\Exception\HostNotResolvedException;
 use SwooleDoctrinePool\Exception\InvalidConfigurationException;
+use SwooleDoctrinePool\Pool\HostResolver;
 
 use function class_exists;
+use function getenv;
+use function implode;
 use function is_array;
 use function is_int;
 use function is_string;
@@ -75,7 +80,8 @@ final class PgsqlDriver extends AbstractPostgreSQLDriver
         }
 
         try {
-            $pdo = new PDO(self::dsn($params), $params['user'] ?? '', $params['password'] ?? '', $options);
+            $dsn = self::dsn(self::withAddresses($params, HostResolver::current()));
+            $pdo = new PDO($dsn, $params['user'] ?? '', $params['password'] ?? '', $options);
         } catch (PDOException $e) {
             throw Exception::new($e);
         }
@@ -96,9 +102,47 @@ final class PgsqlDriver extends AbstractPostgreSQLDriver
         return $connection;
     }
 
+    /**
+     * Дополняет параметры адресами сервера: libpq разбирала бы имя сама, останавливая воркер. Имя остаётся в host: по
+     * нему libpq проверяет сертификат (sslmode=verify-full).
+     *
+     * @internal
+     *
+     * @param array<string, mixed> $params
+     * @param (Closure(string): list<string>)|null $resolve
+     *
+     * @return array<string, mixed>
+     *
+     * @throws HostNotResolvedException
+     */
+    public static function withAddresses(
+        #[SensitiveParameter]
+        array $params,
+        ?Closure $resolve,
+    ): array {
+        $host = $params['host'] ?? null;
+
+        if ($resolve === null || !is_string($host) || !empty($params['hostaddr'])) {
+            return $params;
+        }
+
+        // Адрес из окружения и файла сервисов libpq берёт сама, hostaddr в DSN его перекрыл бы.
+        foreach (['PGHOSTADDR', 'PGSERVICE'] as $variable) {
+            if ((string)getenv($variable, true) !== '') {
+                return $params;
+            }
+        }
+
+        $addresses = $resolve($host);
+
+        return $addresses === [] ? $params : ['hostaddr' => implode(',', $addresses)] + $params;
+    }
+
     /** @param array<string, mixed> $params */
-    public static function dsn(array $params): string
-    {
+    public static function dsn(
+        #[SensitiveParameter]
+        array $params,
+    ): string {
         $host = $params['host'] ?? null;
         $addresses = $params['hostaddr'] ?? null;
 

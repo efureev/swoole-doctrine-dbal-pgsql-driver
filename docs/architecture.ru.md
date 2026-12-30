@@ -19,12 +19,12 @@ Doctrine\DBAL\Connection ── CoroutineSafeConnection        приложен�
 | `Driver\PoolDriverMiddleware` | `Doctrine\DBAL\Driver\Middleware`: переводит любой Postgres-драйвер на пул, подставляет общий `PoolRegistry`. Должен быть самым внутренним |
 | `Driver\VirtualConnection` | driver-level соединение на всю жизнь обёртки; маршрутизирует вызов в lease корутины, вне корутины — в одно прямое PDO |
 | `Driver\LeaseAwareStatement` / `LeaseAwareResult` | проверка владения: statement из чужой корутины или после release → `LeaseViolationException`; результат после release читать нельзя |
-| `Driver\PoolExceptionConverter` | поверх штатного PostgreSQL-конвертера: `08xxx`/`57P0x`/характерные сообщения → `ConnectionLost`; исчерпание пула → `PoolExhaustedException` |
+| `Driver\PoolExceptionConverter` | поверх штатного PostgreSQL-конвертера: `08xxx`/`57P0x`/характерные сообщения → `ConnectionLost` (после `Coroutine::cancel()` — с `CancelledException` в `getPrevious()`); исчерпание пула → `PoolExhaustedException` |
 | `DBAL\CoroutineSafeConnection` | обёртка (`wrapperClass`): `beginTransaction/commit/rollBack/…` на `TransactionState` lease текущей корутины; `close()` = release lease |
 | `Lease\Lease`, `LeaseSet`, `LeaseBinder` | владение соединением корутиной: контекст корутины, `defer`, идемпотентный release |
 | `Pool\Pool` | семафор + idle-стек + учёт; acquire/release/maintain/drain/close |
 | `Pool\Slots` (`ChannelSlots`) | счётный семафор на `Swoole\Coroutine\Channel`: FIFO-ожидание с таймаутом |
-| `Pool\HostResolver` | разбирает имя сервера до подключения, не останавливая воркер, и помнит последний адрес на случай отказа DNS. Имя остаётся в `host`, адреса идут в `hostaddr`; имя, у которого не подтверждено, что адреса есть только у одного семейства, оставляет libpq |
+| `Pool\HostResolver` | разбирает имя сервера до подключения, не останавливая воркер, и помнит последний адрес на случай отказа DNS. Имя остаётся в `host`, адреса идут в `hostaddr`; имя, у которого не подтверждено, что адреса есть только у одного семейства, оставляет libpq (воркеру без IPv6 хватает IPv4). Вызывает его `PgsqlDriver` через контекст корутины: декоратор между пулом и ним может подменить `host` |
 | `Pool\HostAddresses` | ответы DNS об одном имени по семействам адресов и те, кто их ждёт |
 | `Pool\PoolRegistry` | пулы воркера по DSN, общий `LeaseBinder`, `closeAll()`, статистика, защита от fork |
 | `Config\PoolConfig` | настройки с проверкой и приведением строк из env |
@@ -133,12 +133,11 @@ lease не привязан, defer не зарегистрирован, токе
 **Зависший коннект**
 
 ```
-Pool::acquire → токен взят → Pool::open: Timer::tick(connect_timeout) → HostResolver ждёт DNS → PDO ждёт ответа сервера
+Pool::acquire → токен взят → Pool::open: Timer::tick(connect_timeout) → HostResolver ждёт DNS → PDO ждёт ответа сервера → SET NAMES (при charset)
   → таймер: Coroutine::cancel(cid) → ожидание прервано, PDOException 08006 [7] или HostNotResolvedException
      (прервать не удалось — повтор через тот же срок)
   → таймер снят → токен возвращён → ConnectTimedOut(stats) → ConnectTimeoutException → PoolConnectTimeoutException
-успешный коннект снимает таймер раньше, чем корутина снова уступит планировщику;
-ответ на запрос так не прервать — драйвер Swoole после cancel() снова встаёт в ожидание
+успешный коннект снимает таймер раньше, чем корутина снова уступит планировщику
 ```
 
 **Рецикл и остановка воркера**

@@ -28,7 +28,7 @@ $connection = DriverManager::getConnection([
             'idle_timeout' => 60, 'max_uses' => 0, 'validate_idle_after' => 5.0,
             'reset_on_release' => 'discard', 'maintenance_interval' => 0, 'connect_timeout' => 1.0,
         ],
-        // int-ключи (PDO::ATTR_*) доходят до PDO; PDO::ATTR_TIMEOUT под Swoole не работает — см. connect_timeout
+        // int-ключи (PDO::ATTR_*) доходят до PDO; срок подключения в корутине — connect_timeout выше
     ],
 ], $config);
 ```

@@ -9,6 +9,7 @@ use Doctrine\DBAL\Driver\PDO\Exception as PdoDriverException;
 use Override;
 use PDOException;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use SwooleDoctrinePool\DBAL\CoroutineSafeConnection;
@@ -309,6 +310,42 @@ final class VirtualConnectionTest extends TestCase
         self::assertArrayNotHasKey('wrapperClass', $seen);
         self::assertArrayNotHasKey('driverClass', $seen);
         self::assertSame([\PDO::ATTR_TIMEOUT => 7], $seen['driverOptions']);
+    }
+
+    /**
+     * @param array<int|string, mixed> $driverOptions
+     */
+    #[DataProvider('connectDeadlines')]
+    public function testThePdoDeadlineNeverComesBeforeTheOneOfThePool(array $driverOptions, ?int $expected): void
+    {
+        $connection = $this->driver->connect(['driverOptions' => $driverOptions] + self::PARAMS);
+        $connection->query('SELECT 1');
+
+        $seen = $this->inner->paramsSeen[0]['driverOptions'];
+        self::assertIsArray($seen);
+        self::assertSame($expected, $seen[\PDO::ATTR_TIMEOUT] ?? null);
+    }
+
+    /** Срока пула там нет, а по сроку PDO libpq переходит к следующему хосту: увеличить его — дольше ждать мёртвый. */
+    public function testOutsideACoroutineThePdoDeadlineIsLeftAlone(): void
+    {
+        $this->api->leaveCoroutines();
+        $connection = $this->driver->connect(['driverOptions' => ['pool' => ['connect_timeout' => 60.0]]] + self::PARAMS);
+        $connection->query('SELECT 1');
+
+        self::assertSame([], $this->inner->paramsSeen[0]['driverOptions']);
+    }
+
+    /** @return iterable<string, array{array<int|string, mixed>, ?int}> */
+    public static function connectDeadlines(): iterable
+    {
+        yield 'по умолчанию' => [[], null];
+        yield 'меньше 30 с, срока PDO' => [['pool' => ['connect_timeout' => 29.9]], null];
+        yield 'столько же' => [['pool' => ['connect_timeout' => 30.0]], 31];
+        yield 'больше' => [['pool' => ['connect_timeout' => 60.5]], 62];
+        yield 'больше, чем принимает libpq' => [['pool' => ['connect_timeout' => 1e12]], 2_147_483_647];
+        yield 'без срока' => [['pool' => ['connect_timeout' => INF]], null];
+        yield 'задан приложением' => [['pool' => ['connect_timeout' => 60.0], \PDO::ATTR_TIMEOUT => 5], 5];
     }
 
     public function testAClosedPoolIsReplacedOnTheNextQueryOfTheSameConnection(): void

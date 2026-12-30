@@ -14,6 +14,9 @@ if command -v apt-get >/dev/null 2>&1 && ! command -v git >/dev/null 2>&1; then
     apt-get update >/dev/null
     apt-get install -y --no-install-recommends git unzip >/dev/null
     rm -rf /var/lib/apt/lists/*
+elif command -v apk >/dev/null 2>&1 && ! command -v git >/dev/null 2>&1; then
+    log 'installing git/unzip for composer'
+    apk add --no-cache git unzip >/dev/null
 fi
 
 # Debian/Ubuntu-сборки PHP держат расширения выключенными; swoole не грузится без pdo.
@@ -34,8 +37,8 @@ php -r 'exit(extension_loaded("swoole") ? 0 : 1);' || {
     log 'FATAL: ext-swoole is not loadable in this image'
     exit 1
 }
-php -r 'exit(version_compare(swoole_version(), "6.2.0", ">=") ? 0 : 1);' || {
-    log "FATAL: swoole $(php -r 'echo swoole_version();') is older than 6.2.0"
+php -r 'exit(version_compare(swoole_version(), "6.3.3", ">=") ? 0 : 1);' || {
+    log "FATAL: swoole $(php -r 'echo swoole_version();') is older than 6.3.3"
     exit 1
 }
 php -r 'exit(defined("SWOOLE_HOOK_PDO_PGSQL") ? 0 : 1);' || {

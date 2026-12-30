@@ -28,7 +28,7 @@ $connection = DriverManager::getConnection([
             'idle_timeout' => 60, 'max_uses' => 0, 'validate_idle_after' => 5.0,
             'reset_on_release' => 'discard', 'maintenance_interval' => 0, 'connect_timeout' => 1.0,
         ],
-        // integer keys (PDO::ATTR_*) reach PDO; PDO::ATTR_TIMEOUT does not work under Swoole — see connect_timeout
+        // integer keys (PDO::ATTR_*) reach PDO; the connect deadline in a coroutine is connect_timeout above
     ],
 ], $config);
 ```

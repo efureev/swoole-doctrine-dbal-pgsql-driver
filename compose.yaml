@@ -37,7 +37,7 @@ services:
     build:
       context: tests/Integration/docker
       args:
-        BASE_IMAGE: '${BASE_IMAGE:-phpswoole/swoole:6.2.3-php8.5-zts}'
+        BASE_IMAGE: '${BASE_IMAGE:-phpswoole/swoole:6.3.3-php8.5-zts}'
     image: 'swoole-doctrine-pool-integration:${BASE_TAG:-default}'
     working_dir: /app
     volumes:

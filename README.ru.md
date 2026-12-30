@@ -18,12 +18,12 @@ DoctrineBundle на пул тремя строками конфигурации.
 |                       |                                                                                                                             |
 |-----------------------|-----------------------------------------------------------------------------------------------------------------------------|
 | PHP                   | ≥ 8.5 (ZTS — рабочая сборка под Swoole)                                                                                     |
-| ext-swoole            | ≥ 6.2, собранный с `--enable-swoole-pgsql`; в `hook_flags` должен быть `SWOOLE_HOOK_PDO_PGSQL` (входит в `SWOOLE_HOOK_ALL`) |
+| ext-swoole            | ≥ 6.3.3, собранный с `--enable-swoole-pgsql`; в `hook_flags` должен быть `SWOOLE_HOOK_PDO_PGSQL` (входит в `SWOOLE_HOOK_ALL`) |
 | PDO-драйвер `pgsql` | корутинный из Swoole (`php --ri swoole` → `coroutine_pgsql => enabled`). Штатный `ext-pdo_pgsql` может оставаться — он должен грузиться **раньше** swoole, чтобы Swoole перерегистрировал драйвер |
 | doctrine/dbal         | ^4.4                                                                                                                        |
 | Symfony (опционально) | ^8.1, doctrine/doctrine-bundle ^3                                                                                           |
 
-Официальные образы `phpswoole/swoole:6.2.x-php8.5[-zts]` собраны с поддержкой pgsql.
+Официальные образы `phpswoole/swoole:6.3.3-php8.5[-zts|-alpine]` собраны с поддержкой pgsql.
 
 ## Установка
 
@@ -89,9 +89,9 @@ $server->on('workerStop', static fn() => $registry->closeAll());
   транзакции родителя.
 - Не обращайтесь к БД до старта воркера: пул, унаследованный после fork, будет отброшен с warning.
 - `size × число воркеров` должно укладываться в `max_connections` Postgres.
-- Срок подключения вместе с разбором имени сервера — `connect_timeout` пула (по умолчанию 2 с): pdo_pgsql под Swoole не соблюдает ни
-  `PDO::ATTR_TIMEOUT`, ни `connect_timeout` в DSN. В прямом режиме (вне корутины) срок не действует, а ответ
-  на уже отправленный запрос пул не ограничивает вовсе.
+- Срок подключения вместе с разбором имени сервера — `connect_timeout` пула (по умолчанию 2 с). В прямом режиме (вне
+  корутины) он не действует, там срок задаёт `PDO::ATTR_TIMEOUT` (по умолчанию 30 с на хост). Ответ на уже
+  отправленный запрос пул не ограничивает вовсе.
 - Пакет делает coroutine-safe только DBAL. UnitOfWork ORM остаётся состоянием одного `EntityManager`:
   под конкурентные корутины нужен свой EntityManager на корутину.
 - `reset_on_release: rollback_only` экономит round-trip, но `SET`, advisory locks и temp-таблицы
@@ -123,8 +123,8 @@ composer up && composer integration                  # интеграционн�
 composer down
 ```
 
-Матрица интеграционных образов: `phpswoole/swoole:6.2.3-php8.5-zts` (по умолчанию),
-`SWOOLE_IMAGES="phpswoole/swoole:6.2.3-php8.5" composer integration` — NTS.
+Матрица интеграционных образов: `phpswoole/swoole:6.3.3-php8.5-zts` (по умолчанию),
+`SWOOLE_IMAGES="phpswoole/swoole:6.3.3-php8.5" composer integration` — NTS, `…-php8.5-alpine` — Alpine.
 
 ## Лицензия
 

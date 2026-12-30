@@ -59,11 +59,11 @@ independent and parallelisable.
 | Suite | Command | Needs |
 |---|---|---|
 | `unit` | `composer test-unit` | nothing: no ext-swoole, no Postgres, fakes only |
-| `integration` | `composer up && composer integration` | docker: Swoole 6.2.3 + Postgres 17 |
+| `integration` | `composer up && composer integration` | docker: Swoole 6.3.3 + Postgres 17 |
 | everything for CI | `composer ci` | phpcs + psalm + unit |
 
 `tests/Integration/run.sh` builds an image for every `BASE_IMAGE` in the matrix (default
-`phpswoole/swoole:6.2.3-php8.5-zts`; `SWOOLE_IMAGES="…"` for your own), mounts the repository at `/app`
+`phpswoole/swoole:6.3.3-php8.5-zts`; `SWOOLE_IMAGES="…"` for your own), mounts the repository at `/app`
 and runs the suite against the Postgres from `compose.yaml`. Inside the container the tests find the database
 through `POOL_TEST_DSN`; without it the suite is skipped.
 

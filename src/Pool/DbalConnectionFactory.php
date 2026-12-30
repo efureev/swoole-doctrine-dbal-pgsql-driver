@@ -5,17 +5,19 @@ declare(strict_types=1);
 namespace SwooleDoctrinePool\Pool;
 
 use Doctrine\DBAL\Driver as DoctrineDriver;
+use Doctrine\DBAL\Driver\Connection;
 use Override;
 use PDO;
 use SensitiveParameter;
 use SwooleDoctrinePool\Config\PoolConfig;
+use SwooleDoctrinePool\Coroutine\CoroutineApi;
 use SwooleDoctrinePool\Exception\InvalidConfigurationException;
 use SwooleDoctrinePool\Exception\UnsupportedRuntimeException;
 
-use function getenv;
-use function implode;
+use function ceil;
 use function is_array;
-use function is_string;
+use function is_finite;
+use function min;
 
 /**
  * Открывает соединения через штатный DBAL-драйвер pdo_pgsql: DSN, ATTR_DISABLE_PREPARES, SET NAMES
@@ -24,6 +26,11 @@ use function is_string;
  */
 final class DbalConnectionFactory implements ConnectionFactory
 {
+    /** Срок подключения у самого PDO: столько секунд на каждый хост, если PDO::ATTR_TIMEOUT не задан. */
+    private const int PDO_CONNECT_TIMEOUT = 30;
+    /** Больше libpq не примет: срок для неё — int. */
+    private const int MAX_PDO_CONNECT_TIMEOUT = 2_147_483_647;
+
     /** @var array<string, mixed> */
     private readonly array $params;
 
@@ -35,6 +42,7 @@ final class DbalConnectionFactory implements ConnectionFactory
         private readonly Clock $clock,
         private readonly ?HostResolver $hosts = null,
         private readonly float $connectTimeout = PoolConfig::DEFAULT_CONNECT_TIMEOUT,
+        private readonly ?CoroutineApi $api = null,
     ) {
         if (!empty($params['persistent'])) {
             throw InvalidConfigurationException::persistentNotAllowed();
@@ -49,11 +57,43 @@ final class DbalConnectionFactory implements ConnectionFactory
         $this->params = $params;
     }
 
+    /**
+     * Первым должен выйти срок пула: по своему PDO завершил бы подключение как потерянное соединение, и приложение
+     * получило бы ConnectionLost вместо PoolConnectTimeoutException. Заданный приложением срок PDO остаётся как есть.
+     *
+     * Только в корутине: вне её срока у пула нет, а по сроку PDO libpq переходит к следующему хосту. Под хуком Swoole
+     * она этого не делает, сколько ни задай.
+     *
+     * @param array<string, mixed> $params
+     *
+     * @return array<string, mixed>
+     */
+    private static function withPdoTimeout(
+        #[SensitiveParameter]
+        array $params,
+        float $connectTimeout,
+    ): array {
+        $options = $params['driverOptions'] ?? [];
+
+        if (
+            !is_finite($connectTimeout)
+            || $connectTimeout < (float)self::PDO_CONNECT_TIMEOUT
+            || !is_array($options)
+            || isset($options[PDO::ATTR_TIMEOUT])
+        ) {
+            return $params;
+        }
+
+        $options[PDO::ATTR_TIMEOUT] = (int)min(ceil($connectTimeout) + 1.0, (float)self::MAX_PDO_CONNECT_TIMEOUT);
+
+        return ['driverOptions' => $options] + $params;
+    }
+
     #[Override]
     public function open(int $id): PhysicalConnection
     {
         $startedAt = $this->clock->now();
-        $connection = $this->inner->connect($this->resolvedParams());
+        $connection = $this->connect();
         $native = $connection->getNativeConnection();
 
         if (!$native instanceof PDO) {
@@ -69,27 +109,14 @@ final class DbalConnectionFactory implements ConnectionFactory
         );
     }
 
-    /**
-     * Имя остаётся в host, адреса идут рядом: по имени libpq проверяет сертификат (sslmode=verify-full), а внутренний
-     * драйвер, не знающий hostaddr, подключится по имени, как обычно.
-     *
-     * @return array<string, mixed>
-     */
-    private function resolvedParams(): array
+    /** Вне пула разбор имени драйверу не передаётся, и имя разбирает libpq. */
+    private function connect(): Connection
     {
-        $host = $this->params['host'] ?? null;
+        $params = $this->api?->inCoroutine() === true
+            ? self::withPdoTimeout($this->params, $this->connectTimeout)
+            : $this->params;
+        $connect = fn(): Connection => $this->inner->connect($params);
 
-        if ($this->hosts === null || !is_string($host) || !empty($this->params['hostaddr'])) {
-            return $this->params;
-        }
-
-        // Адрес из окружения libpq берёт сама, hostaddr в DSN его перекрыл бы.
-        if ((string)getenv('PGHOSTADDR', true) !== '') {
-            return $this->params;
-        }
-
-        $addresses = $this->hosts->resolve($host, $this->connectTimeout);
-
-        return $addresses === [] ? $this->params : ['hostaddr' => implode(',', $addresses)] + $this->params;
+        return $this->hosts === null ? $connect() : $this->hosts->whileConnecting($this->connectTimeout, $connect);
     }
 }

@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | PHP | ≥ 8.5 (ZTS is the production build for Swoole) |
-| ext-swoole | ≥ 6.2 built with `--enable-swoole-pgsql`; `SWOOLE_HOOK_PDO_PGSQL` in `hook_flags` (part of `SWOOLE_HOOK_ALL`) |
+| ext-swoole | ≥ 6.3.3 built with `--enable-swoole-pgsql`; `SWOOLE_HOOK_PDO_PGSQL` in `hook_flags` (part of `SWOOLE_HOOK_ALL`) |
 | PDO `pgsql` driver | Swoole's coroutine one (`php --ri swoole` → `coroutine_pgsql => enabled`). The stock `ext-pdo_pgsql` may stay loaded, but it must load before swoole (ini priority) so that Swoole re-registers the driver |
 | doctrine/dbal | ^4.4 |
 | Symfony (optional) | ^8.1 + doctrine/doctrine-bundle ^3 |
@@ -18,7 +18,7 @@ Check the image:
 php -r 'var_dump(swoole_version(), defined("SWOOLE_HOOK_PDO_PGSQL"), in_array("pgsql", PDO::getAvailableDrivers()));'
 ```
 
-Expected: `6.2.x`, `true`, `true`. The official `phpswoole/swoole:6.2.x-php8.5[-zts]` images qualify.
+Expected: `6.3.3`, `true`, `true`. The official `phpswoole/swoole:6.3.3-php8.5[-zts|-alpine]` images qualify.
 
 ## Installation
 

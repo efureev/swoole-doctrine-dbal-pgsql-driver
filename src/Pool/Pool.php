@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SwooleDoctrinePool\Pool;
 
+use Doctrine\DBAL\Driver\PDO\Exception as PdoDriverException;
 use PDOException;
 use SwooleDoctrinePool\Config\PoolConfig;
 use SwooleDoctrinePool\Config\ResetPolicy;
@@ -625,17 +626,16 @@ final class Pool
     /**
      * Открывает соединение на уже взятом токене; при любой ошибке токен возвращается.
      *
-     * Хук pdo_pgsql ждёт ответа сервера на подключение без срока: его цикл опроса не видит ни
-     * connect_timeout libpq, ни PDO::ATTR_TIMEOUT, — и зависший Postgres/pgbouncer навсегда занял бы слот,
-     * а воркер не завершился бы при рецикле. Срок держит таймер, прерывающий ожидание корутины. Он
-     * периодический: если в момент срабатывания ожидание прервать нельзя (файловый ввод-вывод в стороннем
-     * драйвере), попытка повторяется через тот же срок. Снимается таймер раньше, чем корутина снова уступит
-     * планировщику, поэтому следующий её ввод-вывод он не прервёт. В срок входит и разбор имени (HostResolver).
+     * Свой срок у pdo_pgsql есть (PDO::ATTR_TIMEOUT), но в целых секундах и по умолчанию 30 с на каждый хост: столько
+     * зависший Postgres/pgbouncer держал бы слот и не давал воркеру завершиться при рецикле. Срок пула держит таймер,
+     * прерывающий ожидание корутины. Он периодический: если в момент срабатывания ожидание прервать нельзя (файловый
+     * ввод-вывод в стороннем драйвере), попытка повторяется через тот же срок. Снимается таймер раньше, чем корутина
+     * снова уступит планировщику, поэтому следующий её ввод-вывод он не прервёт. В срок входят и разбор имени
+     * (HostResolver), и SET NAMES.
      *
-     * Таймаутом считается отказ подключения (08006) или разбора имени после сработавшего cancel(). cancel() бывает
-     * успешным впустую — ожидание ответа на SET NAMES драйвер Swoole возобновляет, — но ошибка запроса приходит с
-     * кодом сервера или HY000 и остаётся своей. Текст ошибки не опора: с несколькими адресами хоста libpq копит в
-     * нём прошлые попытки.
+     * Таймаутом считается отказ подключения (08006) или разбора имени после сработавшего cancel(). Ответ сервера может
+     * прийти одновременно со сроком, а сторонний драйвер — возобновить ожидание: такая ошибка приходит с кодом сервера
+     * или HY000 и остаётся своей.
      *
      * @throws ConnectTimeoutException
      * @throws \Doctrine\DBAL\Driver\Exception
@@ -663,8 +663,8 @@ final class Pool
                     $timerId = $api->tick(
                         $this->config->connectTimeout,
                         static function () use ($api, $cid, &$cancelled): void {
-                            // Отмена уже дошла. Если корутина в SET NAMES, драйвер Swoole снова встаёт в ожидание,
-                            // и повторные отмены лишь гоняли бы её туда и обратно.
+                            // Отмена уже дошла. Драйвер, который после неё снова встаёт в ожидание, повторные отмены
+                            // лишь гоняли бы туда и обратно.
                             if ($cancelled) {
                                 return;
                             }
@@ -783,6 +783,11 @@ final class Pool
         return $connection;
     }
 
+    /**
+     * @throws PdoDriverException проверку прервало приложение
+     *
+     * @psalm-suppress InternalClass, InternalMethod Exception::new — то, чем пользуется сам DBAL
+     */
     private function validate(PhysicalConnection $connection, float $now): bool
     {
         $threshold = $this->config->validateIdleAfter;
@@ -801,7 +806,12 @@ final class Pool
             $connection->pdo()->query('SELECT 1');
 
             return true;
-        } catch (PDOException) {
+        } catch (PDOException $e) {
+            // Прервало приложение (Coroutine::cancel()): замени пул соединение, отменённый запрос выполнился бы.
+            if (LostConnectionClassifier::isCancelled($e)) {
+                throw PdoDriverException::new($e);
+            }
+
             $this->validationFailuresTotal++;
 
             return false;

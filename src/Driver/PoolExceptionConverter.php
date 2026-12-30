@@ -11,6 +11,7 @@ use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\Query;
 use Override;
 use SwooleDoctrinePool\Exception\AcquireTimeoutException;
+use SwooleDoctrinePool\Exception\CancelledException;
 use SwooleDoctrinePool\Exception\ConnectionLostException;
 use SwooleDoctrinePool\Exception\ConnectTimeoutException;
 use SwooleDoctrinePool\Exception\PoolClosedException;
@@ -41,7 +42,7 @@ final class PoolExceptionConverter implements ExceptionConverter
             return $exception;
         }
 
-        if ($exception instanceof ConnectionLostException) {
+        if ($exception instanceof ConnectionLostException || $exception instanceof CancelledException) {
             return new ConnectionLost($exception, $query);
         }
 
@@ -53,6 +54,10 @@ final class PoolExceptionConverter implements ExceptionConverter
         // слот надолго не держит.
         if ($exception instanceof ConnectTimeoutException) {
             return new PoolConnectTimeoutException($exception, $query);
+        }
+
+        if (LostConnectionClassifier::isCancelled($exception)) {
+            return new ConnectionLost(CancelledException::during($exception), $query);
         }
 
         $converted = $this->inner->convert($exception, $query);

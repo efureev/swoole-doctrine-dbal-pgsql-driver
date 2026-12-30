@@ -19,4 +19,7 @@ interface ResolvingCoroutineApi extends CoroutineApi
      * @return list<string>|null [] — адресов этого семейства у имени нет, null — DNS отказал или не ответил
      */
     public function resolveHost(string $host, int $family): ?array;
+
+    /** Есть ли у сервера приложения адрес IPv6, кроме loopback и link-local. Если неизвестно — true. */
+    public function hasIpv6(): bool;
 }

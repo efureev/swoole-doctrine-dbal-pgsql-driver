@@ -59,11 +59,11 @@ public function testParallelLookups(): void
 | Набор | Команда | Что нужно |
 |---|---|---|
 | `unit` | `composer test-unit` | ничего: без ext-swoole и без Postgres, на фейках |
-| `integration` | `composer up && composer integration` | docker: Swoole 6.2.3 + Postgres 17 |
+| `integration` | `composer up && composer integration` | docker: Swoole 6.3.3 + Postgres 17 |
 | всё для CI | `composer ci` | phpcs + psalm + unit |
 
 `tests/Integration/run.sh` собирает образ на каждом `BASE_IMAGE` из матрицы (по умолчанию
-`phpswoole/swoole:6.2.3-php8.5-zts`; `SWOOLE_IMAGES="…"` — своя), монтирует репозиторий в `/app`
+`phpswoole/swoole:6.3.3-php8.5-zts`; `SWOOLE_IMAGES="…"` — своя), монтирует репозиторий в `/app`
 и гоняет набор поверх Postgres из `compose.yaml`. Внутри контейнера тесты находят БД по `POOL_TEST_DSN`;
 без него набор скипается.
 

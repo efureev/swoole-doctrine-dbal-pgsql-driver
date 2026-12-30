@@ -12,7 +12,9 @@ use Doctrine\DBAL\Driver\Statement;
 use Override;
 use PDO;
 use PDOException;
+use Swoole\Coroutine\CanceledException;
 use SwooleDoctrinePool\Coroutine\CoroutineApi;
+use SwooleDoctrinePool\Exception\CancelledException;
 use SwooleDoctrinePool\Exception\ConnectionLostException;
 use SwooleDoctrinePool\Lease\Lease;
 use SwooleDoctrinePool\Lease\LeaseBinder;
@@ -183,7 +185,12 @@ final class VirtualConnection implements DriverConnection
             $this->pool = ($this->poolResolver)();
         }
 
-        return $this->binder->acquire($this->pool);
+        try {
+            return $this->binder->acquire($this->pool);
+        } catch (CanceledException $e) {
+            // Coroutine::cancel($cid, true) в ожидании слота, DNS, подключения или проверки: как и посреди запроса.
+            throw CancelledException::during($e);
+        }
     }
 
     /**
@@ -237,6 +244,11 @@ final class VirtualConnection implements DriverConnection
     {
         try {
             return $operation();
+        } catch (CanceledException $e) {
+            // Coroutine::cancel($cid, true): запрос на соединении ещё выполняется.
+            $lease->markBroken();
+
+            throw CancelledException::during($e);
         } catch (DriverException | PDOException $e) {
             if ($this->classifier->isLost($e)) {
                 $lease->markBroken();

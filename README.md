@@ -18,12 +18,12 @@ connections onto the pool with three lines of configuration.
 | | |
 |---|---|
 | PHP | ≥ 8.5 (ZTS is the production build for Swoole) |
-| ext-swoole | ≥ 6.2 built with `--enable-swoole-pgsql`; `SWOOLE_HOOK_PDO_PGSQL` in `hook_flags` (part of `SWOOLE_HOOK_ALL`) |
+| ext-swoole | ≥ 6.3.3 built with `--enable-swoole-pgsql`; `SWOOLE_HOOK_PDO_PGSQL` in `hook_flags` (part of `SWOOLE_HOOK_ALL`) |
 | PDO `pgsql` driver | Swoole's coroutine one (`php --ri swoole` → `coroutine_pgsql => enabled`). The stock `ext-pdo_pgsql` may stay loaded — it must load **before** swoole so that Swoole re-registers the driver |
 | doctrine/dbal | ^4.4 |
 | Symfony (optional) | ^8.1 with doctrine/doctrine-bundle ^3 |
 
-The official `phpswoole/swoole:6.2.x-php8.5[-zts]` images are built with pgsql support.
+The official `phpswoole/swoole:6.3.3-php8.5[-zts|-alpine]` images are built with pgsql support.
 
 ## Installation
 
@@ -89,9 +89,9 @@ Details: [docs/standalone.md](docs/standalone.md).
   transaction.
 - Do not touch the database before the worker starts: a pool inherited across fork is discarded with a warning.
 - `size × number of workers` must fit into Postgres `max_connections`.
-- The connect deadline, host name lookup included, is the pool's `connect_timeout` (2 s by default). pdo_pgsql under Swoole ignores
-  `PDO::ATTR_TIMEOUT` and `connect_timeout` in the DSN; in direct mode (outside a coroutine) no deadline applies,
-  and the pool never bounds the answer to a query already sent.
+- The connect deadline, host name lookup included, is the pool's `connect_timeout` (2 s by default). It does not apply
+  in direct mode (outside a coroutine), where `PDO::ATTR_TIMEOUT` does (30 s per host by default). The pool never bounds
+  the answer to a query already sent.
 - The package makes DBAL coroutine-safe. The ORM UnitOfWork is still the state of one `EntityManager`:
   concurrent coroutines need an EntityManager per coroutine.
 - `reset_on_release: rollback_only` saves a round-trip, but `SET`, advisory locks and temp tables survive
@@ -126,8 +126,8 @@ composer up && composer integration                  # integration tests in dock
 composer down
 ```
 
-Integration image matrix: `phpswoole/swoole:6.2.3-php8.5-zts` (default),
-`SWOOLE_IMAGES="phpswoole/swoole:6.2.3-php8.5" composer integration` — NTS.
+Integration image matrix: `phpswoole/swoole:6.3.3-php8.5-zts` (default),
+`SWOOLE_IMAGES="phpswoole/swoole:6.3.3-php8.5" composer integration` — NTS, `…-php8.5-alpine` — Alpine.
 
 ## License
 

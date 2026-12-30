@@ -13,17 +13,12 @@ use PHPUnit\Framework\TestCase;
 use SwooleDoctrinePool\Coroutine\CoroutineApi;
 use SwooleDoctrinePool\Coroutine\ResolvingCoroutineApi;
 use SwooleDoctrinePool\Event\EventEmitter;
-use SwooleDoctrinePool\Pool\DbalConnectionFactory;
 use SwooleDoctrinePool\Pool\HostResolver;
 use SwooleDoctrinePool\Tests\Unit\Fake\FakeClock;
 use SwooleDoctrinePool\Tests\Unit\Fake\FakeCoroutineApi;
-use SwooleDoctrinePool\Tests\Unit\Fake\FakeInnerDriver;
-
-use function putenv;
 
 /** Случаи, когда имя остаётся libpq. Сам разбор требует корутин — HostResolutionTest в интеграционном наборе. */
 #[CoversClass(HostResolver::class)]
-#[CoversClass(DbalConnectionFactory::class)]
 final class HostResolverTest extends TestCase
 {
     /** @return iterable<string, array{string}> */
@@ -36,6 +31,11 @@ final class HostResolverTest extends TestCase
         yield 'каталог сокета' => ['/var/run/postgresql'];
         yield 'абстрактный сокет' => ['@postgres'];
         yield 'список хостов' => ['db-1,db-2'];
+        // Дальше — синтаксис строки подключения: libpq сама отбросит лишнее вокруг имени.
+        yield 'перевод строки в конце' => ["postgres\n"];
+        yield 'пробел в конце' => ['postgres '];
+        yield 'кавычки' => ["'postgres'"];
+        yield 'другой параметр после имени' => ['postgres target_session_attrs=read-write'];
     }
 
     #[DataProvider('hostsWithoutAName')]
@@ -52,39 +52,7 @@ final class HostResolverTest extends TestCase
     /** Свой CoroutineApi, написанный до ResolvingCoroutineApi, продолжает работать. */
     public function testARuntimeThatCannotResolveLeavesTheHostToLibpq(): void
     {
-        $driver = new FakeInnerDriver();
-        $clock = new FakeClock();
-
-        (new DbalConnectionFactory($driver, ['host' => 'db'], $clock, self::resolver(new FakeCoroutineApi())))->open(1);
-
-        self::assertSame([['host' => 'db']], $driver->paramsSeen);
-    }
-
-    public function testAnAddressGivenByTheApplicationIsNotReplaced(): void
-    {
-        $driver = new FakeInnerDriver();
-        $params = ['host' => 'db', 'hostaddr' => '10.0.0.1'];
-        $resolver = self::resolver(self::apiKnowingNoAddresses(cid: 1));
-
-        (new DbalConnectionFactory($driver, $params, new FakeClock(), $resolver))->open(1);
-
-        self::assertSame([$params], $driver->paramsSeen);
-    }
-
-    /** hostaddr в DSN перекрыл бы адрес, который libpq берёт из окружения. */
-    public function testAnAddressFromTheEnvironmentIsLeftToLibpq(): void
-    {
-        $driver = new FakeInnerDriver();
-        $resolver = self::resolver(self::apiKnowingNoAddresses(cid: 1));
-        putenv('PGHOSTADDR=10.0.0.1');
-
-        try {
-            (new DbalConnectionFactory($driver, ['host' => 'db'], new FakeClock(), $resolver))->open(1);
-        } finally {
-            putenv('PGHOSTADDR');
-        }
-
-        self::assertSame([['host' => 'db']], $driver->paramsSeen);
+        self::assertSame([], self::resolver(new FakeCoroutineApi())->resolve('db', 1.0));
     }
 
     private static function resolver(CoroutineApi $api): HostResolver
@@ -104,6 +72,12 @@ final class HostResolverTest extends TestCase
             public function resolveHost(string $host, int $family): array
             {
                 return [];
+            }
+
+            #[Override]
+            public function hasIpv6(): bool
+            {
+                return true;
             }
 
             #[Override]

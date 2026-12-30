@@ -37,9 +37,13 @@ The same keys under `driverOptions['pool']` of the DBAL parameters:
 ],
 ```
 
-Integer keys of `driverOptions` (`PDO::ATTR_*`) go to PDO untouched. They cannot bound the connect time:
-the pdo_pgsql built into Swoole honors neither `PDO::ATTR_TIMEOUT` nor `connect_timeout` in the DSN — inside
-a coroutine or outside one. Use the pool key `connect_timeout` instead.
+Integer keys of `driverOptions` (`PDO::ATTR_*`) go to PDO untouched. `PDO::ATTR_TIMEOUT` is PDO's own connect
+deadline: whole seconds per host, 30 by default. It also applies outside a coroutine, where the pool key
+`connect_timeout` does not; inside a coroutine use `connect_timeout`. When `connect_timeout` is 30 s or more and
+`PDO::ATTR_TIMEOUT` is not set, the pool raises the PDO deadline itself inside a coroutine. It never changes the one you
+set: if the PDO deadline expires first, the application gets `ConnectionLost`, not `PoolConnectTimeoutException`. Only
+outside a coroutine does libpq move on to the next host when the PDO deadline expires; under the Swoole hook the connect
+ends there. `PDO::ATTR_PREFETCH => 0` is not supported: with it the second query on the same connection already fails.
 
 ## Keys
 
@@ -49,7 +53,7 @@ a coroutine or outside one. Use the pool key `connect_timeout` instead.
 | `size` | int ≥ 1 | 10 | Maximum number of simultaneously open pool connections **in one worker**. It is also the cap on concurrent DB requests per worker: a lease is held until the end of the HTTP request. `size × workers ≤ max_connections` |
 | `min_idle` | int 0..size | 0 | How many idle connections to keep open. Opened on `swoole.worker_start` (Symfony) or `PoolRegistry::warmUpAll()`; maintained by the reaper |
 | `acquire_timeout` | float > 0, s | 5.0 | How long to wait for a free connection when all `size` are busy. Afterwards — `PoolExhaustedException` (extends `Doctrine\DBAL\Exception\ConnectionException`), no lease is handed out |
-| `connect_timeout` | float ≥ 0.001, s | 2.0 | How long establishing a physical connection may take: host name lookup, TCP, TLS, authentication. Afterwards the wait is cancelled (`Coroutine::cancel()`), the slot goes back to the pool, the application gets `PoolConnectTimeoutException` (a `Doctrine\DBAL\Exception\ConnectionException`, not a `ConnectionLost`) wrapping `ConnectTimeoutException`. Without a deadline a connect to a stalled Postgres/pgbouncer waits forever: it holds the slot and keeps the worker from exiting on recycle. Applies in coroutines only and to the connect only: the answer to a query cannot be interrupted under the hook (see below), so `SET NAMES` for a configured `charset` is outside the deadline. The deadline covers the whole connect, not each address of a multi-host DSN (`host=a,b`): libpq moves to the next host on an error, not on a deadline, so a first host that hangs without a RST never lets it reach the second. Names in such a list are resolved by libpq itself, blocking the worker: with a silent DNS the deadline does not apply, so list addresses there. The same goes for a name that has both IPv4 and IPv6 addresses, or whose DNS does not answer about one of the families. No deadline — `.inf` |
+| `connect_timeout` | float ≥ 0.001, s | 2.0 | How long establishing a physical connection may take: host name lookup, TCP, TLS, authentication, `SET NAMES` when `charset` is set. Afterwards the wait is cancelled (`Coroutine::cancel()`), the slot goes back to the pool, the application gets `PoolConnectTimeoutException` (a `Doctrine\DBAL\Exception\ConnectionException`, not a `ConnectionLost`) wrapping `ConnectTimeoutException`. Without it a connect to a stalled Postgres/pgbouncer waits for `PDO::ATTR_TIMEOUT` (30 s per host): it holds the slot and keeps the worker from exiting on recycle. Applies in coroutines only and to the connect only. The deadline covers the whole connect, not each address of a multi-host DSN (`host=a,b`): libpq moves to the next host on an error, not on a deadline, so a first host that hangs without a RST never lets it reach the second. Names in such a list are resolved by libpq itself, blocking the worker: with a silent DNS the deadline does not apply, so list addresses there. The same goes for a name with 16 addresses or more and, when the worker has IPv6, for a name that has both IPv4 and IPv6 addresses or whose DNS does not answer about one of the families. `.inf` leaves only the PDO deadline |
 | `max_lifetime` | int ≥ 0, s | 3600 | Lifetime of a physical connection; older ones are closed on release or by maintenance. Survives failover, pgbouncer restarts, backend memory growth. `0` — unlimited |
 | `idle_timeout` | int ≥ 0, s | 300 | Idle longer than this — closed by maintenance, but never below `min_idle`. `0` — never |
 | `max_uses` | int ≥ 0 | 0 | After how many leases to close the connection forcibly. A safety net against session-state leaks under `rollback_only`. `0` — unlimited |
@@ -152,19 +156,41 @@ Otherwise pgBouncer is not needed: the pool already reuses connections, resets s
 - `acquire_timeout` below the load balancer / client timeout, otherwise the client leaves before the server
   answers 503.
 - `acquire_timeout + connect_timeout` is the worst-case wait for a slot plus a new connection, service queries
-  excluded (`SET NAMES` when `charset` is set, the `SELECT 1` check of a connection that sat idle — see below). Keep
+  excluded (the `SELECT 1` check of a connection that sat idle — see below). Keep
   the sum below
   Swoole's `max_wait_time` (3 s by default): otherwise a recycling worker is killed forcibly together with the
   requests still waiting for the database. The defaults (5 + 2 s) do not meet this rule — set both in HTTP workers.
   An unfinished DNS request keeps the worker beyond `connect_timeout`, until libc gives up: `timeout` × `attempts` from
-  `resolv.conf` for every `nameserver`, and longer still with `search`.
-- The pool does not bound the answer to a query already sent: under the pdo_pgsql hook Swoole's driver goes back
-  to waiting after `Coroutine::cancel()`. This includes the service queries — `SET NAMES` on connect, the
-  `SELECT 1` check, `ROLLBACK` and `DISCARD ALL` on release. Long queries are bounded by `statement_timeout`,
+  `resolv.conf` for every `nameserver`, and longer still with `search`. On glibc images, when the worker has IPv6, a
+  single silent domain in `search` is enough: looking for an IPv6 address, libc walks all of them even though the IPv4
+  address has been found. Remove such a domain, or end the name with a dot (`db.example.com.`) — `search` does not apply
+  to it, but with `sslmode=verify-full` the dot keeps the name from matching the certificate.
+- A worker without IPv6 takes the first IPv4 address found through `search`. libpq differs in one case: when the name has
+  only an IPv6 address in the first domain, it stops there and fails to connect, while the pool takes the IPv4 address
+  from the next domain. If different databases share a short name across `search` domains, use the full name.
+- DNS requests take the threads Swoole also uses for files: `aio_worker_num`, 8 per CPU by default. While DNS is silent,
+  requests are retried, at most once every 0.25 s, so a shorter `connect_timeout` may not be enough right after a DNS
+  outage. Retries stop once three quarters of the threads are taken. The first request about each name
+  always goes out: with many servers and few threads, use addresses. Under SWOOLE_THREAD the whole process shares these
+  threads, while every worker thread sends its own first request about a name: size `aio_worker_num` for all of them.
+  Set it with `Server::set()`. In Swoole 6.3.3 `Coroutine::set()` does not change the number of threads, and the pool
+  cannot see a limit set with `swoole_async_set()`: retries then stop only when all the threads are taken.
+- While DNS is unavailable, connects use the last address it confirmed, for up to a day. The first one waits for an
+  answer for half of `connect_timeout` (1.8 s at most), the next ones for up to 50 ms. If DNS is back but answers slower
+  than that, a connect may still go to the previous address during the first seconds. If the database has moved in the
+  meantime, the address may belong to another server; `sslmode=verify-full` protects from connecting to a wrong one.
+- The pool does not bound the answer to a query already sent. This includes the service queries — the `SELECT 1`
+  check, `ROLLBACK` and `DISCARD ALL` on release. The application may interrupt its own query with
+  `Coroutine::cancel()`: it ends in `ConnectionLost` with a `CancelledException` in `getPrevious()`, and the connection
+  is closed. `cancel($cid, true)` in the middle of a query, or while the pool is getting a connection, gives the same rather than
+  `Swoole\Coroutine\CanceledException`: otherwise DBAL would try to roll the transaction back on a busy connection. Only
+  the wait is interrupted, though; Postgres keeps running the query: a write may commit after `ConnectionLost`, and its
+  backend stays on top of `size` until the query ends. To stop it on the server, use `statement_timeout` or
+  `pg_cancel_backend()` from another connection. Long queries are bounded by `statement_timeout`,
   waiting for a server in pgbouncer by its `query_wait_timeout`; a server that stops answering mid-query holds the
   coroutine until TCP breaks.
 - Leave `charset` unset if the database encoding is already the one you need: it is an extra query on every
-  connect, and its answer is not covered by `connect_timeout`.
+  connect, and it uses up `connect_timeout`.
 - `connect_timeout` — with headroom over the usual connect time (single to tens of milliseconds inside one
   network, up to a hundred with TLS and SCRAM), but well below `acquire_timeout`: while the database is down
   every attempt holds a slot for the whole deadline.

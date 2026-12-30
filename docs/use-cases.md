@@ -46,8 +46,9 @@ $this->db->transactional(function (Connection $db) use ($from, $to, $amount): vo
   a warning and dispatches `RolledBackOnRelease`. No data is lost, but it is a handler bug — watch
   `rollbacksOnReleaseTotal`.
 - Nested `beginTransaction()` → `SAVEPOINT`, as in DBAL.
-- `ConnectionLost` mid-transaction → the server rolled the transaction back, the connection is destroyed, the
-  next query runs on a fresh one. Whether to retry is the application's decision (see scenario 10).
+- `ConnectionLost` mid-transaction → the server rolled the transaction back (unless the connection broke, or the wait
+  was cancelled, on `COMMIT` itself: the server may have completed it), the connection is destroyed, the next query runs
+  on a fresh one. Whether to retry is the application's decision (see scenario 10).
 
 ## 3. ORM: an EntityManager per coroutine
 
@@ -216,13 +217,20 @@ Standalone: `(new Driver(registry: $registry))->poolFor($params)->warmUp()` in `
 - A connection that died **while idle** is caught by `validate_idle_after` (by default a `SELECT 1` for
   connections idle > 5 s) — the application's query goes through without an error on a fresh connection.
 - A connection that died **during a query** yields `Doctrine\DBAL\Exception\ConnectionLost`: the connection
-  is destroyed, the server rolled the transaction back. Retrying is up to the application, and only for
-  idempotent operations:
+  is destroyed, the server rolled the transaction back. The exception is a break on `COMMIT` itself or on a query
+  outside a transaction: the server may have completed it. So retrying is up to the application, and only for
+  idempotent operations.
+- `Coroutine::cancel()` in the middle of a query also yields `ConnectionLost`, but with a `CancelledException` in
+  `getPrevious()`: the application itself cancelled the work, and it must not be retried.
 
 ```php
 try {
     return $this->db->transactional($work);
-} catch (ConnectionLost) {
+} catch (ConnectionLost $e) {
+    if ($e->getPrevious() instanceof CancelledException) {
+        throw $e;                             // we cancelled it ourselves: Coroutine::cancel()
+    }
+
     return $this->db->transactional($work);   // one retry on a fresh connection
 }
 ```

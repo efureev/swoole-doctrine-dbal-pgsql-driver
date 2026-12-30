@@ -7,14 +7,18 @@ namespace SwooleDoctrinePool\Pool;
 use Doctrine\DBAL\Driver\Exception as DriverException;
 use PDOException;
 use SwooleDoctrinePool\Exception\AcquireTimeoutException;
+use SwooleDoctrinePool\Exception\CancelledException;
 use SwooleDoctrinePool\Exception\ConnectTimeoutException;
+use SwooleDoctrinePool\Exception\HostNotResolvedException;
 use SwooleDoctrinePool\Exception\PoolClosedException;
 use Throwable;
 
+use function extension_loaded;
 use function in_array;
 use function is_string;
 use function str_contains;
 use function str_starts_with;
+use function swoole_strerror;
 
 /**
  * Отличает «соединение мертво» от прочих ошибок. Только для таких соединение уничтожается вместо
@@ -42,20 +46,12 @@ final class LostConnectionClassifier
 
     public function isLost(Throwable $exception): bool
     {
-        // Отказ пула выдать соединение: потерять было нечего. Проверяется по всей цепочке до SQLSTATE: DBAL-обёртка
-        // отдаёт его 08001, а внутри ConnectTimeoutException — 08006 прерванного коннекта.
-        for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
-            if (
-                $e instanceof AcquireTimeoutException
-                || $e instanceof ConnectTimeoutException
-                || $e instanceof PoolClosedException
-            ) {
-                return false;
-            }
+        if (self::isRefusedByPool($exception)) {
+            return false;
         }
 
         for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
-            $sqlState = $this->sqlState($e);
+            $sqlState = self::sqlState($e);
 
             if ($sqlState !== null && str_starts_with($sqlState, '08')) {
                 return true;
@@ -75,7 +71,60 @@ final class LostConnectionClassifier
         return false;
     }
 
-    private function sqlState(Throwable $e): ?string
+    /**
+     * Прервало ли ожидание само приложение (Coroutine::cancel()). Отдельного кода у этого нет, у pdo_pgsql — только
+     * текст ECANCELED на языке, который приложение задало через setlocale().
+     */
+    public static function isCancelled(Throwable $exception): bool
+    {
+        if (self::isRefusedByPool($exception)) {
+            return false;
+        }
+
+        for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
+            if (
+                $e instanceof CancelledException
+                || ($e instanceof HostNotResolvedException && $e->isInterrupted)
+            ) {
+                return true;
+            }
+
+            if (self::sqlState($e) !== '08006') {
+                continue;
+            }
+
+            if (
+                str_contains($e->getMessage(), 'Operation canceled')
+                || (extension_loaded('swoole') && str_contains($e->getMessage(), swoole_strerror(SOCKET_ECANCELED)))
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Отказ пула выдать соединение: потерять было нечего, и отменило ожидание не приложение. Проверяется по всей
+     * цепочке до SQLSTATE: DBAL-обёртка отдаёт его 08001, а внутри ConnectTimeoutException — 08006 прерванного
+     * коннекта.
+     */
+    private static function isRefusedByPool(Throwable $exception): bool
+    {
+        for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
+            if (
+                $e instanceof AcquireTimeoutException
+                || $e instanceof ConnectTimeoutException
+                || $e instanceof PoolClosedException
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function sqlState(Throwable $e): ?string
     {
         if ($e instanceof DriverException) {
             return $e->getSQLState();
